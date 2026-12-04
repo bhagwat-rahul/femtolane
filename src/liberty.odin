@@ -1,17 +1,14 @@
-/*
-There are 3 types of attributes in liberty:
-1. simple: `name : value,`
-2. complex: `name(arg1, arg2, ...)`
-3. group: `name(arg1, arg2, ...) { body }`
-
-GL netlist lex and Liberty lex is different cz in lib files we have 200+ keywords we need to switch over and just store their vals (or nested vals) whereas in GL netlist there are only like 8-10 keywords and the semantics are more important
-*/
+// Metadata import, following the Liberty Reference Manual (2020.09): library,
+// cell, pg_pin, pin, bus, and bundle. Timing and power tables are not retained.
 
 package main
 
+import "core:compress"
+import "core:compress/deflate"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:time/datetime"
@@ -228,6 +225,16 @@ LibertyCell :: struct {
 	name: string,
 	area: f64,
 	pins: [dynamic]LibertyPin,
+	pin_groups: [dynamic]LibertyPinGroup,
+}
+
+// A member selector such as DATA[7:0] is a declaration, not eight scalar pins.
+LibertyPinGroup :: struct {
+	using pin: LibertyPin,
+	kind: enum {Bus, Bundle},
+	bus_type: string,
+	bundle_members: string, // members(...) argument list, in declaration order
+	members: [dynamic]LibertyPin,
 }
 
 LibertyPin :: struct {
@@ -237,20 +244,54 @@ LibertyPin :: struct {
 	pg_type:   string,
 }
 
-// TODO(rahul): this is probably slow af, weird control flow in such a hot loop, fix
-liberty_skip_whitespace_and_comments :: #force_inline proc(l: ^Lexer) {
-	lexer_skip_newlines_and_whitespaces(l)
-	liberty_single_line_comment: if lexer_peek(l) == SLASH && lexer_peek(l, 1) == SLASH {
-		for {
-			if lexer_peek(l) == NEWLINE { break } else { lexer_advance(l) }
-		}
+LibertyTokenKind :: enum { EOF, Ident, Atom, Quoted, Colon, Semicolon, Comma, LParen, RParen, LBrace, RBrace }
+LibertyToken :: struct { kind: LibertyTokenKind, start, end: int }
+
+liberty_skip_trivia :: proc(l: ^Lexer) {
+	for {
+		lexer_skip_c_trivia(l)
+		if lexer_peek(l) != ESCAPE_SYMBOL || (lexer_peek(l, 1) != NEWLINE && lexer_peek(l, 1) != NEWLINE_CARRIAGE_RETURN) { break }
+		lexer_advance(l, 2)
 	}
-	liberty_multi_line_comment: if lexer_peek(l) == SLASH && lexer_peek(l, 1) == ASTERISK {
-		for {
-			if lexer_peek(l) == ASTERISK && lexer_peek(l, 1) == SLASH { lexer_advance(l, 2); break } else { lexer_advance(l) }
-		}
+}
+
+liberty_next_token :: proc(l: ^Lexer) -> LibertyToken {
+	liberty_skip_trivia(l)
+	start := l.idx
+	if start == len(l.src) { return {.EOF, start, start} }
+	c := lexer_peek(l)
+	if lexer_is_ident_start(c) || c == ESCAPE_SYMBOL {
+		lexer_scan_ident(l)
+		return {.Ident, start, l.idx}
 	}
-	lexer_skip_newlines_and_whitespaces(l)
+	lexer_advance(l)
+	kind: LibertyTokenKind
+	switch c {
+	case COLON: kind = .Colon
+	case SEMICOLON: kind = .Semicolon
+	case COMMA: kind = .Comma
+	case LPAREN: kind = .LParen
+	case RPAREN: kind = .RParen
+	case LCURLY: kind = .LBrace
+	case RCURLY: kind = .RBrace
+	case DOUBLE_QUOTE:
+		kind = .Quoted
+		// LUT rows are long strings. Search a contiguous span, then count its
+		// newlines in bulk; only an odd run of backslashes escapes the quote.
+		for {
+			n := strings.index_byte(string(l.src[l.idx:]), DOUBLE_QUOTE)
+			lexer_ensure(l, n >= 0, "Unterminated Liberty string")
+			i := l.idx + n
+			for i > l.idx && l.src[i-1] == ESCAPE_SYMBOL { i -= 1 }
+			escaped := (l.idx + n - i) % 2 != 0
+			lexer_advance(l, n+1)
+			if !escaped { break }
+		}
+	case:
+		kind = .Atom
+		if lexer_is_ident_char(c) { for lexer_is_ident_char(lexer_peek(l)) { lexer_advance(l) } }
+	}
+	return {kind, start, l.idx}
 }
 
 liberty_parse_trip_point :: proc(v: f64) -> TripPoint {
@@ -258,46 +299,132 @@ liberty_parse_trip_point :: proc(v: f64) -> TripPoint {
 	return TripPoint(v)
 }
 
-liberty_simple_value :: #force_inline proc(node: ^LibertyNode) -> string {
-	value := strings.trim_space(node.value)
+liberty_unquote :: proc(value: string) -> string {
 	if len(value) >= 2 && value[0] == DOUBLE_QUOTE && value[len(value) - 1] == DOUBLE_QUOTE {
 		return value[1:len(value) - 1]
 	}
 	return value
 }
 
-liberty_parse_number :: #force_inline proc(node: ^LibertyNode) -> f64 {
-	value, ok := strconv.parse_f64(liberty_simple_value(node))
-	ensure(ok, fmt.tprintf("Invalid numeric value for Liberty attribute %s", node.name))
+liberty_number :: proc(l: ^Lexer, text: string) -> f64 {
+	value, ok := strconv.parse_f64(text)
+	lexer_ensure(l, ok, "Invalid numeric Liberty attribute")
 	return value
 }
 
-liberty_parse_cell :: proc(node: ^LibertyNode, allocator: mem.Allocator) -> LibertyCell {
-	ensure(len(node.args) == 1, "Liberty cell group must have one name")
-	cell := LibertyCell {
-		name = node.args[0],
-		pins = make([dynamic]LibertyPin, allocator),
-	}
-
-	for child in node.children {
-		switch child.name {
-		case "area": cell.area = liberty_parse_number(child)
-		case "pin", "pg_pin":
-			ensure(len(child.args) == 1, "Liberty pin group must have one name")
-			pin := LibertyPin {
-				name = child.args[0],
+// Pull one statement header. Values and argument lists borrow input only until import ends.
+LibertyStatement :: struct { name, value: string, group: bool, arg_count: int }
+liberty_statement :: proc(l: ^Lexer) -> (s: LibertyStatement, more: bool) {
+	n := liberty_next_token(l)
+	for n.kind == .Semicolon { n = liberty_next_token(l) }
+	if n.kind == .RBrace { return {}, false }
+	lexer_ensure(l, n.kind == .Ident, "Expected Liberty statement name")
+	s.name = string(l.src[n.start:n.end])
+	op := liberty_next_token(l)
+	simple := op.kind == .Colon || (op.kind == .Atom && l.src[op.start] == '=')
+	lexer_ensure(l, simple || op.kind == .LParen, "Expected ':', '=' or '('")
+	t := liberty_next_token(l)
+	start, end := t.start, t.start
+	depth := 0
+	for {
+		if simple && t.kind == .Semicolon || !simple && depth == 0 && t.kind == .RParen { break }
+		lexer_ensure(l, t.kind != .EOF && t.kind != .RBrace && t.kind != .LBrace, "Unterminated Liberty statement")
+		if !simple && depth == 0 && t.kind == .Comma { s.arg_count += 1 }
+		if t.kind == .LParen { depth += 1 } else if t.kind == .RParen { depth -= 1 }
+		end = t.end
+		previous := l^
+		t = liberty_next_token(l)
+		// Some released ASAP7 and SKY130 libraries omit ';' before the next statement.
+		if simple && depth == 0 && l.newlines != previous.newlines {
+			next := l^
+			if t.kind == .RBrace || (t.kind == .Ident && liberty_next_token(&next).kind in bit_set[LibertyTokenKind]{.Colon, .LParen}) {
+				l^ = previous
+				break
 			}
-			for attribute in child.children {
-				switch attribute.name {
-				case "direction": pin.direction = liberty_simple_value(attribute)
-				case "function": pin.function = liberty_simple_value(attribute)
-				case "pg_type": pin.pg_type = liberty_simple_value(attribute)
-				}
-			}
-			append(&cell.pins, pin)
 		}
 	}
-	return cell
+	s.value = string(l.src[start:end])
+	if simple { s.value = liberty_unquote(s.value) } else {
+		if end > start { s.arg_count += 1 }
+		liberty_skip_trivia(l)
+		s.group = lexer_peek(l) == '{'
+		if s.group { lexer_advance(l) }
+	}
+	return s, true
+}
+
+// Unprojected groups (e.g. timing, internal_power, test_cell) never allocate.
+// Their braces still nest; the lexer hides delimiters inside strings and comments.
+liberty_skip_body :: proc(l: ^Lexer) {
+	depth := 1
+	for depth > 0 {
+		#partial switch liberty_next_token(l).kind {
+		case .LBrace: depth += 1
+		case .RBrace: depth -= 1
+		case .EOF: lexer_panic(l, "Unterminated Liberty group")
+		}
+	}
+}
+
+liberty_pin_body :: proc(l: ^Lexer, p: ^LibertyPin, group: ^LibertyPinGroup, a: mem.Allocator) {
+	for {
+		s, ok := liberty_statement(l); if !ok { break }
+		if s.group {
+			if group != nil && s.name == "pin" { liberty_read_pins(l, s.value, &group.members, a) } else { liberty_skip_body(l) }
+			continue
+		}
+		switch s.name {
+		case "direction": p.direction = strings.clone(s.value, a)
+		case "function": p.function = strings.clone(s.value, a)
+		case "pg_type": p.pg_type = strings.clone(s.value, a)
+		case "bus_type": if group != nil && group.kind == .Bus { group.bus_type = strings.clone(s.value, a) }
+		case "members": if group != nil && group.kind == .Bundle { group.bundle_members = strings.clone(s.value, a) }
+		}
+	}
+}
+
+liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a: mem.Allocator) {
+	p: LibertyPin
+	liberty_pin_body(l, &p, nil, a)
+	// Split at comma tokens, not at punctuation in a bus selector or a quoted name.
+	names := Lexer{src = transmute([]byte)args, filepath = l.filepath}
+	for {
+		t := liberty_next_token(&names)
+		start, end := t.start, t.start
+		for t.kind != .Comma && t.kind != .EOF { end = t.end; t = liberty_next_token(&names) }
+		lexer_ensure(l, end > start, "Missing Liberty pin name")
+		p.name = strings.clone(liberty_unquote(args[start:end]), a)
+		append(pins, p)
+		if t.kind == .EOF { break }
+	}
+}
+
+liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator) -> LibertyCell {
+	c := LibertyCell{name = strings.clone(liberty_unquote(name), a)}
+	c.pins.allocator = a
+	c.pin_groups.allocator = a
+	for {
+		s, ok := liberty_statement(l); if !ok { break }
+		if !s.group { if s.name == "area" { c.area = liberty_number(l, s.value) }; continue }
+		switch s.name {
+		case "pin", "pg_pin": liberty_read_pins(l, s.value, &c.pins, a)
+		case "bus", "bundle":
+			lexer_ensure(l, s.arg_count == 1, "Expected one bus or bundle name")
+			b: LibertyPinGroup
+			b.kind = .Bus if s.name == "bus" else .Bundle
+			b.name = strings.clone(liberty_unquote(s.value), a)
+			b.members.allocator = a
+			liberty_pin_body(l, &b.pin, &b, a)
+			append(&c.pin_groups, b)
+		case: liberty_skip_body(l)
+		}
+	}
+	return c
+}
+
+liberty_is_gzip_path :: proc(path: string) -> bool {
+	SUFFIX :: ".lib.gz"
+	return len(path) >= len(SUFFIX) && strings.equal_fold(path[len(path) - len(SUFFIX):], SUFFIX)
 }
 
 liberty_read_file :: proc(liberty_filepath: string, allocator: mem.Allocator, process_corner := LibertyProcessCorner("")) -> LibertyLibrary {
@@ -311,155 +438,90 @@ liberty_read_file :: proc(liberty_filepath: string, allocator: mem.Allocator, pr
 		resolved_liberty_path = file_picker.pick_path(file_picker_request)
 	}
 	ensure(len(resolved_liberty_path) > 0, "Program terminated as you did not select a liberty file")
-	data, err := os.read_entire_file_from_path(resolved_liberty_path, allocator)
-	ensure(err == nil, fmt.tprintln("FileReadError:", err))
+	heap := runtime.heap_allocator()
+	file, open_err := os.open(resolved_liberty_path)
+	if open_err != nil { panic(fmt.tprintf("Cannot open Liberty file %s: %v", resolved_liberty_path, open_err)) }
+	defer os.close(file)
+	if liberty_is_gzip_path(resolved_liberty_path) {
+		output: [dynamic]byte
+		output.allocator = heap
+		defer delete(output)
+		window: [compress.CONTEXT_WINDOW_SIZE]byte
+		z := compress.init_context_from_stream(os.to_stream(file), &output, buffer = window[:])
+		if err := deflate.decompress_gzip(&z, allocator = heap); err != nil {
+			panic(fmt.tprintf("Cannot decode Liberty gzip file %s: %v", resolved_liberty_path, err))
+		}
+		if len(z.window) != 0 { panic(fmt.tprintf("Trailing data in Liberty gzip file %s", resolved_liberty_path)) }
+		return liberty_parse_source(output[:], resolved_liberty_path, allocator, process_corner)
+	}
+	data, err := os.read_entire_file_from_file(file, heap)
+	if err != nil { panic(fmt.tprintf("Cannot read Liberty file %s: %v", resolved_liberty_path, err)) }
+	defer delete(data, heap)
+	return liberty_parse_source(data, resolved_liberty_path, allocator, process_corner)
+}
 
+liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, allocator: mem.Allocator, process_corner: LibertyProcessCorner) -> LibertyLibrary {
 	l: Lexer = {
 		src      = data,
 		idx      = 0,
 		filepath = resolved_liberty_path,
 	}
 
-	nodes := make([dynamic]^LibertyNode, allocator)
-
-	for l.idx < len(l.src) {
-		liberty_skip_whitespace_and_comments(&l)
-		if l.idx >= len(l.src) { break }
-
-		n := liberty_parse_statement(&l, allocator)
-		append(&nodes, n)
-	}
-
-	root: ^LibertyNode
-	for node in nodes {
-		if node.name == "library" {
-			root = node
-			break
-		}
-	}
-	ensure(root != nil, "Liberty file has no library group")
-	ensure(len(root.args) == 1, "Liberty library group must have one name")
+	root, found := liberty_statement(&l)
+	lexer_ensure(&l, found && root.group && root.name == "library", "Expected a Liberty library group")
+	lexer_ensure(&l, root.arg_count == 1, "Expected one Liberty library name")
 
 	source_lib_filepath := strings.clone(resolved_liberty_path, allocator) or_else panic("Unable to clone Liberty filepath")
 	process_corner_string := strings.clone(string(process_corner), allocator) or_else panic("Unable to clone Liberty process corner")
 	library := LibertyLibrary {
-		name = root.args[0],
+		name = strings.clone(liberty_unquote(root.value), allocator),
+		time_unit = .NS_1, voltage_unit = .V_1,
 		cells = make([dynamic]LibertyCell, allocator),
 		pvt_corner = {process_corner = LibertyProcessCorner(process_corner_string), source_lib_filepath = source_lib_filepath},
 	}
 
-	for child in root.children {
-		switch child.name {
-		case "nom_process": library.nom_process = liberty_parse_number(child)
-		case "nom_temperature":
-			library.nom_temperature = liberty_parse_number(child)
-			library.pvt_corner.temperature_celsius = i16(library.nom_temperature)
-		case "nom_voltage":
-			library.nom_voltage = liberty_parse_number(child)
-			library.pvt_corner.voltage_millivolts = u32(library.nom_voltage * 1000 + 0.5)
-		case "cell": append(&library.cells, liberty_parse_cell(child, allocator))
+	for {
+		s, ok := liberty_statement(&l); if !ok { break }
+		if s.group {
+			if s.name == "cell" {
+				lexer_ensure(&l, s.arg_count == 1, "Expected one Liberty cell name")
+				append(&library.cells, liberty_read_cell(&l, s.value, allocator))
+			} else { liberty_skip_body(&l) }
+			continue
+		}
+		switch s.name {
+		case "nom_process": library.nom_process = liberty_number(&l, s.value)
+		case "nom_temperature": library.nom_temperature = liberty_number(&l, s.value)
+		case "nom_voltage": library.nom_voltage = liberty_number(&l, s.value)
+		case "time_unit":
+			switch s.value {
+			case "1ps": library.time_unit = .PS_1
+			case "10ps": library.time_unit = .PS_10
+			case "100ps": library.time_unit = .PS_100
+			case "1ns": library.time_unit = .NS_1
+			case: lexer_panic(&l, "Unknown Liberty time_unit")
+			}
+		case "voltage_unit":
+			switch s.value {
+			case "1mV": library.voltage_unit = .MV_1
+			case "10mV": library.voltage_unit = .MV_10
+			case "100mV": library.voltage_unit = .MV_100
+			case "1V": library.voltage_unit = .V_1
+			case: lexer_panic(&l, "Unknown Liberty voltage_unit")
+			}
 		}
 	}
-
+	mv_per_unit := [VoltageUnit]f64{.MV_1 = 1, .MV_10 = 10, .MV_100 = 100, .V_1 = 1000}
+	library.pvt_corner.voltage_millivolts = u32(library.nom_voltage * mv_per_unit[library.voltage_unit] + 0.5)
+	library.pvt_corner.temperature_celsius = i16(library.nom_temperature)
+	// The API returns the first library, but don't silently accept a truncated second one.
+	for {
+		liberty_skip_trivia(&l)
+		if l.idx == len(l.src) { break }
+		if lexer_peek(&l) == ';' { lexer_advance(&l); continue }
+		s, ok := liberty_statement(&l)
+		lexer_ensure(&l, ok, "Unexpected top-level closing brace")
+		if s.group { liberty_skip_body(&l) }
+	}
 	return library
-}
-
-LibertyNode :: struct {
-	name:     string,
-	args:     [dynamic]string,
-	value:    string,
-	children: [dynamic]^LibertyNode,
-}
-
-liberty_parse_args :: proc(l: ^Lexer, alloc: mem.Allocator) -> [dynamic]string {
-	args := make([dynamic]string, alloc)
-
-	lexer_consume(l, LPAREN)
-	liberty_skip_whitespace_and_comments(l)
-
-	for lexer_peek(l) != RPAREN {
-
-		c := lexer_peek(l)
-
-		if c == DOUBLE_QUOTE {
-			append(&args, lexer_scan_double_quote_wrapped_string(l))
-		} else if lexer_is_ident_start(c) {
-			append(&args, lexer_scan_ident(l))
-		} else {
-			start := l.idx
-			for lexer_peek(l) != COMMA && lexer_peek(l) != RPAREN { lexer_advance(l) }
-			append(&args, string(l.src[start:l.idx]))
-		}
-
-		liberty_skip_whitespace_and_comments(l)
-
-		if lexer_peek(l) == COMMA {
-			lexer_advance(l)
-			liberty_skip_whitespace_and_comments(l)
-		}
-	}
-
-	lexer_consume(l, RPAREN)
-	return args
-}
-
-liberty_parse_statement :: proc(l: ^Lexer, alloc: mem.Allocator) -> ^LibertyNode {
-	liberty_skip_whitespace_and_comments(l)
-
-	name := lexer_scan_ident(l)
-	liberty_skip_whitespace_and_comments(l)
-
-	node, node_alloc_err := new(LibertyNode, alloc)
-	ensure(node_alloc_err == nil, "Error allocating memory for node")
-	node.name = name
-
-	// SIMPLE: name : value ;
-	liberty_simple_statement: {
-		if lexer_peek(l) == COLON {
-			lexer_advance(l)
-			liberty_skip_whitespace_and_comments(l)
-
-			start := l.idx
-			for lexer_peek(l) != SEMICOLON {
-				lexer_advance(l)
-			}
-
-			node.value = string(l.src[start:l.idx])
-			lexer_consume(l, SEMICOLON)
-			return node
-		}
-	}
-
-	// COMPLEX / GROUP
-	liberty_complex_statement: {
-		if lexer_peek(l) == LPAREN {
-			node.args = liberty_parse_args(l, alloc)
-			liberty_skip_whitespace_and_comments(l)
-
-			// GROUP
-			liberty_group_statement: {
-				if lexer_peek(l) == LCURLY {
-					node.children = make([dynamic]^LibertyNode, alloc)
-
-					lexer_consume(l, LCURLY)
-					liberty_skip_whitespace_and_comments(l)
-
-					for lexer_peek(l) != RCURLY {
-						child := liberty_parse_statement(l, alloc)
-						append(&node.children, child)
-						liberty_skip_whitespace_and_comments(l)
-					}
-
-					lexer_consume(l, RCURLY)
-					return node
-				}
-			}
-
-			// COMPLEX ATTR
-			lexer_consume(l, SEMICOLON)
-			return node
-		}
-	}
-
-	panic(fmt.tprintf("Error: invalid syntax for char %r at byte %d in file %s", lexer_peek(l), l.idx, l.filepath))
 }

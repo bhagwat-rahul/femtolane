@@ -38,6 +38,7 @@ import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:reflect"
+import "core:strconv"
 import "file_picker"
 
 LEF_COMMENT :: '#'
@@ -92,6 +93,7 @@ LefExtension :: struct {
 }
 
 LefDistance :: distinct i64
+LEF_PM_PER_MICRON :: 1_000_000
 LefArea :: distinct u64
 LefSizeWidthByHeight :: struct {
 	size_width_dbu:  LefDistance,
@@ -109,11 +111,12 @@ LefFrequency :: distinct i64
 LefCapacitancePerDistance :: distinct i64 // yF / um
 LefCapacitancePerArea :: distinct i64 // yF / um2
 
-LefAntennaModel :: enum {
+LefAntennaModel :: enum u8 {
 	OXIDE1, // default
 	OXIDE2,
 	OXIDE3,
 	OXIDE4,
+	All, // Partial and diffusion pin areas do not depend on the active oxide.
 }
 
 LefMaskNum :: enum {
@@ -133,14 +136,24 @@ LefDatabase :: struct {
 	fixed_mask:               bool, // disallow mask shifting if true. all lef macro pin shapes need MASK assignments if true
 	placement_sites:          [dynamic]LefPlacementSite,
 	layers:                   [dynamic]LefLayer,
+	layer_ids:                map[string]LefLayerIndex,
+	shapes:                   [dynamic]LefShape,
+	via_shapes:               [dynamic]LefShape,
+	geometry_spacing:         [dynamic]LefGeometrySpacing,
+	ports:                    [dynamic]LefPort,
+	points:                   [dynamic][2]LefDistance,
+	pin_antenna_areas:        [dynamic]LefPinAntennaArea,
 	vias:                     [dynamic]LefVia,
 	via_rules:                [dynamic]LefViaRule,
 	property_definitions:     [dynamic]LefPropertyDefinitions,
 	macros:                   [dynamic]LefMacro,
 	manufacturing_grid_value: LefDistance,
 	max_via_stack:            LefMaxViaStack,
+	same_net_spacing:         [dynamic]LefSameNetSpacing,
 	non_default_rules:        [dynamic]LefNonDefaultRule,
 }
+
+LefSameNetSpacing :: struct { layers: [2]LefLayerIndex, spacing: LefDistance, stack: bool }
 
 LefClearanceMeasure :: enum {
 	MAXXY, // Uses the largest x or y distances for spacing between objects.
@@ -151,6 +164,7 @@ LefClearanceMeasure :: enum {
 LefPlacementSiteName :: distinct string // Not sure if i should ref things by name or pointer or pos in arr
 LefPlacementSite :: struct {
 	site_name:   LefPlacementSiteName,
+	unresolved:  bool, // A macro can reference a site supplied by another library.
 	site_class:  LefPlacementSiteClass,
 	size:        LefSizeWidthByHeight,
 	symmetry:    LefPlacementSiteSymmetry,
@@ -189,23 +203,27 @@ LefPlacementSiteClass :: enum {
 
 LefVia :: struct {
 	name:         string,
+	resistance:   LefResistance,
 	default:      bool,
 	mask_num:     LefMaskNum,
 	enclosures:   [4]LefDistance,
 	offset:       [4]LefDistance,
 	origin:       [2]LefDistance,
-	layers:       [3]^LefLayer, // [bottomMetalLayer, CutLayer, TopMetalLayer]
-	layer_shapes: [3][dynamic]LefDistance,
+	layers:       [3]LefLayerIndex, // Generated via LAYERS; fixed vias carry layer IDs on their shapes.
+	shapes:       LefRange, // Range in via_shapes, not macro shapes.
 }
 
 LefViaRule :: struct {
 	name:         string,
 	generate:     bool, // is it a viarule generate? typically yes unless legacy lef
+	default:      bool,
+	width_pm:     [2][2]i64, // Inclusive limits on the two routing layers; may lie between DBUs.
 	mask_num:     LefMaskNum,
-	enclosures:   [3][2]LefDistance,
-	layers:       [3]^LefLayer,
-	layer_shapes: [3][dynamic]LefDistance,
-	spacing:      [3][2]LefDistance, // can be overridden by SPACING ADJACENTCUTS in cut layer statement.
+	enclosures:   [2][2]LefDistance,
+	layers:       [3]LefLayerIndex,
+	cut_rect:     [4]LefDistance,
+	spacing:      [2]LefDistance,
+	resistance:   LefResistance,
 }
 
 // Min cuts allowed for any via using specified cut layer
@@ -214,18 +232,21 @@ LefLayerMinCuts :: struct {
 	num_cuts:       u32, // minimum no. of cuts allowed for layer positive int
 }
 
-LefLayerIndex :: distinct u8 // not more than 255 layers, some pdks could have more but safe bet for now
-LefLayerProperty :: struct {
-	property_definition: ^LefPropertyDefinitions,
-	value:               LefPropertyDefinitionPropertyType,
+LefLayerIndex :: distinct i32
+LefProperty :: struct {
+	definition: int, // index remains valid when another file adds property definitions
+	value:      LefPropertyDefinitionPropertyType,
 }
 
 LefLayer :: struct {
 	name:               string,
 	manufacturing_grid: LefDistance,
 	mask:               LefMaskNum, // will usually be empty but can be 2 or 3 if specified
-	property:           LefLayerProperty,
-	layer_data:         union {
+	properties:         [dynamic]LefProperty,
+	antenna_model:      LefAntennaModel, // most recent model; defaults to OXIDE1
+	antenna_rules:      [dynamic]LefLayerAntennaRule,
+	current_density:    [dynamic]LefCurrentDensityRule,
+	layer_data:         union { // nil for an unresolved geometry layer name; never infer its type or rules.
 		LefCutLayer,
 		LefImplantLayer,
 		LefRoutingLayer,
@@ -233,29 +254,20 @@ LefLayer :: struct {
 	},
 }
 
-// TODO(rahul): Incomplete
 LefCutLayer :: struct {
-	ac_current_density:           LefAcCurrentDensity,
-	antenna_area_diff_reduce_pwl: LefAntennaAreaDiffReducePwl,
-	antenna_area_factor:          LefAntennaAreaFactor,
-	antenna_area_ratio:           LefAntennaAreaRatio,
-	antenna_cum_area_ratio:       LefAntennaCumAreaRatio,
-	antenna_cum_dif_area_ratio:   LefAntennaCumDiffAreaRatio,
-	// antenna_gate_plus_diff:       LefAntennaGatePlusDiff,
-	// antenna_area_minus_diff:      LefAreaMinusDiff,
-	// spacing_table:                LefCutLayerSpacingTable,
-	// array_spacing:                LefCutLayerArraySpacing,
-	min_width:                    LefDistance,
-	min_spacing:                  LefDistance,
-	enclosures:                   [4]LefDistance, // 0 and 1 is ABOVE overhang 1-2, 2 and 3 is BELOW overhang 1-2
-	// preference_closure:           LefLayerPreferenceClosure,
-	// resistance:                   LefLayerResistance,
-	// property:                     LefProperty,
-	// dc_current_density:           LefDCCurrentDensity,
-	antenna_model:                LefAntennaModel,
-	// antenna_diff_area_ratio:      LefAntennaDiffAreaRatio,
-	// antenna_cum_routing_plus_cut: LefAntennaCumRoutingPlusCut,
-	resistance:                   LefResistance,
+	min_width:   LefDistance,
+	min_spacing: LefDistance,
+	adjacent: [dynamic]struct { cuts: int, within, spacing: LefDistance },
+	array_spacing: [dynamic]struct { cuts: int, cut_spacing, array_spacing: LefDistance },
+	enclosures:  [dynamic]LefCutEnclosure,
+	resistance:  LefResistance,
+}
+
+LefCutEnclosure :: struct {
+	side:     enum { Either, ABOVE, BELOW },
+	preferred: bool,
+	overhang: [2]LefDistance,
+	min_width: LefDistance, // WIDTH threshold; zero means unconditional.
 }
 
 LefImplantLayer :: struct {
@@ -267,19 +279,23 @@ LefImplantLayer :: struct {
 }
 
 LefRoutingLayer :: struct {
-	ac_current_density:           LefAcCurrentDensity,
-	antenna_area_diff_reduce_pwl: LefAntennaAreaDiffReducePwl,
-	antenna_area_factor:          LefAntennaAreaFactor,
-	antenna_area_ratio:           LefAntennaAreaRatio,
-	antenna_model:                LefAntennaModel,
-	antenna_cum_area_ratio:       LefAntennaCumAreaRatio,
 	direction:                    LefRoutingLayerDirection,
-	spacing_rules:                LefRoutingLayerSpacingRules,
+	width, height:                LefDistance, // nominal wire width and height above substrate
+	spacing_rules:                [dynamic]LefRoutingLayerSpacingRule,
 	min_width:                    LefDistance,
-	width_rule:                   LefWidthRule,
+	max_width:                    LefDistance,
+	minimum_cuts:                 [dynamic]LefMinimumCutRule,
+	min_step:                     LefDistance,
+	min_step_type:                enum { Unspecified, STEP },
+	minimum_density:              f64, // percent
+	maximum_density:              f64, // percent
+	density_check_window:         [2]LefDistance,
+	density_check_step:           LefDistance,
+	min_enclosed_area:            LefArea,
 	pitch:                        [2]LefDistance, // if only 1 distance present then both are same x == y
-	offset:                       [2]LefDistance, // if 1 specified then it's for preffered direction routing tracks, if 2 then 1st is x offset for vertical 2nd is y for horizontal
-	area:                         LefArea,
+	offset:                       [2]LefDistance,
+	offset_count:                 u8, // 0: unspecified, 1: preferred direction, 2: x/y
+	area_pm2:                     i64, // rule thresholds need not be on the DBU grid
 	spacing_table:                LefSpacingTable,
 	thickness:                    LefDistance,
 	min_size:                     [dynamic][2]LefDistance, // array of minwidth, minlength
@@ -289,16 +305,26 @@ LefRoutingLayer :: struct {
 }
 
 LefSpacingTable :: struct {
-	parallel_run_length: [dynamic]LefDistance,
-	width:               [dynamic][dynamic]LefDistance,
+	parallel_run_length_pm: [dynamic]i64,
+	rows:                   [dynamic]LefSpacingTableRow,
 }
 
-LefRoutingLayerSpacingRules :: struct {
-	min_spacing:  LefDistance,
-	samenet:      bool, // min spacing rule only applies to same-net metal
-	pgonly:       bool, // min spacing only applies to same-net that's also power or gnd
-	notch_length: LefDistance,
-	// TODO(rahul): a lot more semantic stuff here
+LefSpacingTableRow :: struct {
+	width_pm: i64,
+	spacings: []LefDistance, // one per parallel run length
+}
+
+LefRoutingLayerSpacingRule :: struct {
+	min_spacing: LefDistance,
+	kind: enum { Unconditional, Range, SameNet, SameNetPGOnly },
+	width_range: [2]LefDistance,
+}
+
+LefMinimumCutRule :: struct {
+	count:  int,
+	width:  LefDistance,
+	within: LefDistance,
+	side:   enum { Either, FROMABOVE, FROMBELOW },
 }
 
 LefMastersliceOverlapLayer :: struct {
@@ -313,26 +339,15 @@ LefWidthRule :: struct {
 	width:  f64, // microns
 }
 
-LefAntennaAreaDiffReducePwl :: []f64 // default 1.0 ANTENNAAREADIFFREDUCEPWL
-LefAntennaAreaFactor :: f64 // default 1.0 ANTENNAAREAFACTOR (multiply factor for antenna metal calc)
-LefAntennaAreaMinusDiff :: f64 // default 0.0; antenna ratio cut_area should subtract connected diffusion area
-LefAntennaAreaRatio :: f64 // max legal antenna ratio using metal wire area NOT connected to diffusion diode
-LefAntennaCumAreaRatio :: f64 // cumulative antenna ratio using metal wire area NOT connected to diffusion diode
-LefAntennaCumDiffAreaRatio :: f64 // cumulative antenna ratio using metal wire area CONNECTED to diffusion diode, specify val or using piecewise linear format
-
-LefAcCurrentDensity :: struct {
-	value:         f64, // max val for layer in mA/um
-	type:          LefAcCurrentDensityType,
-	cut_area_vals: []LefArea,
-	frequency:     []f64, // if a single val of 1 provided, ignore, just used to satisfy syntax (freq values, mega-hertz)
-	width:         []f64, // wire width vals, microns
-	table_entries: []f64, // max current for each freq / width pair
+LefLayerAntennaRule :: struct {
+	model: LefAntennaModel,
+	kind: enum u8 { ANTENNADIFFSIDEAREARATIO, ANTENNADIFFAREARATIO, ANTENNAAREARATIO, ANTENNACUMAREARATIO, ANTENNACUMDIFFAREARATIO, ANTENNASIDEAREARATIO, ANTENNAGATEPLUSDIFF, ANTENNASIDEAREAFACTOR },
+	ratio: union { f64, [dynamic][2]f64 }, // scalar or PWL (diffusion area in um², ratio)
 }
 
-LefAcCurrentDensityType :: enum {
-	PEAK,
-	AVERAGE,
-	RMS,
+LefCurrentDensityRule :: struct {
+	kind: enum { DC_AVERAGE, AC_PEAK, AC_AVERAGE, AC_RMS },
+	value: f64,
 }
 
 LefRoutingLayerDirection :: enum {
@@ -343,6 +358,7 @@ LefRoutingLayerDirection :: enum {
 }
 
 LefVersion :: enum {
+	LEF_57,
 	LEF_58, // v5.80
 	LEF_60, // v6.0 (not supported by us yet)
 }
@@ -397,9 +413,10 @@ LefMacro :: struct {
 	electric_equivalent: ^LefMacro, // `EEG macroName` (Electrically equivalent, used for multiple implementations of same OR gate, etc.)
 	size:                LefSizeWidthByHeight,
 	symmetry:            LefPlacementSiteSymmetry,
-	site:                LefPlacementSite,
+	site:                int, // Index in placement_sites, or -1.
 	pins:                [dynamic]LefMacroPin,
-	obstruction:         [dynamic]LefMacroObstructionLayerGeometry,
+	obstruction:         LefRange,
+	properties:          [dynamic]LefProperty,
 	// TODO(rahul): Bunch of other things within each macro
 }
 
@@ -419,22 +436,26 @@ LefMacroPinUse :: enum {
 
 LefMacroPin :: struct {
 	name:      string,
+	net_expr:  string,
 	direction: LefMacroPinDirection,
-	ports:     [dynamic]LefMacroPinPort,
+	ports:     LefRange,
+	shape:     enum u8 { None, ABUTMENT, RING, FEEDTHRU },
+	antenna_areas: LefRange,
 	use:       LefMacroPinUse,
 	// taper_rule: LefTaperRule,
 	// other pin statements
 }
 
-LefMacroPinPort :: struct {
-	layer:  ^LefLayer,
-	points: [dynamic]LefDistance,
-	// points in rect or poly
-}
-
-LefMacroObstructionLayerGeometry :: struct {
-	layer:  ^LefLayer,
-	points: [dynamic][dynamic]LefDistance,
+LefRange :: struct { first, count: int }
+LefPortClass :: enum u8 { NONE, CORE, BUMP }
+LefPort :: struct { using shapes: LefRange, class: LefPortClass }
+LefGeometrySpacing :: struct { shapes: LefRange, spacing: LefDistance }
+LefShape :: struct { layer: LefLayerIndex, points: LefRange } // Two points for a rectangle, three or more for a polygon.
+LefPinAntennaArea :: struct {
+	using value: struct #raw_union { area: LefArea, ratio: f64 },
+	layer: LefLayerIndex, // -1 means all layers
+	model: LefAntennaModel,
+	kind: enum u8 { ANTENNAGATEAREA, ANTENNADIFFAREA, ANTENNAPARTIALCUTAREA, ANTENNAPARTIALMETALAREA, ANTENNAPARTIALMETALSIDEAREA, ANTENNAMAXAREACAR, ANTENNAMAXCUTCAR, ANTENNAMAXSIDEAREACAR },
 }
 
 LefMacroPinDirection :: enum {
@@ -485,6 +506,8 @@ LefMaxViaStack :: struct {
 
 LefNonDefaultRule :: struct {
 	name:         string,
+	layers:       [dynamic]struct { layer: LefLayerIndex, width: LefDistance },
+	use_via_rules: [dynamic]string, // retain names even for rules not in the tech file
 	diag_width:   f64, // diagonal width for layerName when 45 degree routing used (microns)
 	hard_spacing: bool, // if true, then any spacing values violating requirements are treated as 'hard' violations instead of soft errors
 	min_cuts:     LefLayerMinCuts,
@@ -530,12 +553,20 @@ lef_create_new_database :: proc(allocator: mem.Allocator) -> LefDatabase {
 		extensions               = make([dynamic]LefExtension, allocator), // store all extensions in this
 		fixed_mask               = false, // default false, make true if sttmt found
 		layers                   = make([dynamic]LefLayer, allocator),
+		layer_ids                = make(map[string]LefLayerIndex, allocator),
+		shapes                   = make([dynamic]LefShape, allocator),
+		via_shapes               = make([dynamic]LefShape, allocator),
+		geometry_spacing         = make([dynamic]LefGeometrySpacing, allocator),
+		ports                    = make([dynamic]LefPort, allocator),
+		points                   = make([dynamic][2]LefDistance, allocator),
+		pin_antenna_areas        = make([dynamic]LefPinAntennaArea, allocator),
 		vias                     = make([dynamic]LefVia, allocator),
 		via_rules                = make([dynamic]LefViaRule, allocator),
 		property_definitions     = make([dynamic]LefPropertyDefinitions, allocator),
 		macros                   = make([dynamic]LefMacro, allocator),
 		manufacturing_grid_value = 0, // not sure yet if good to start w 0 default
 		max_via_stack            = LefMaxViaStack{},
+		same_net_spacing         = make([dynamic]LefSameNetSpacing, allocator),
 		non_default_rules        = make([dynamic]LefNonDefaultRule, allocator),
 	}
 	return lef_database
@@ -556,30 +587,117 @@ lef_read_file_into_database :: proc(filepath: string = "", allocator: mem.Alloca
 	data, err := os.read_entire_file_from_path(resolved_lef_path, allocator)
 	ensure(err == nil, fmt.tprint("Lef File Read Error:", err))
 
-	l: Lexer = {
-		src      = data,
-		idx      = 0,
-		filepath = resolved_lef_path,
-	}
-
-	for l.idx < len(l.src) {
-		lef_skip_whitespace_and_comments(&l)
-		if l.idx >= len(l.src) { break }
+	l := LefCursor{lexer = Lexer{src = data, filepath = resolved_lef_path}}
+	for lef_peek(&l).kind != .EOF {
 		lef_handle_statement(&l, lef_database, allocator)
 	}
 }
 
-lef_skip_whitespace_and_comments :: #force_inline proc(l: ^Lexer) {
+LefTokenKind :: enum { EOF, Ident, Number, Quoted, Semicolon, LParen, RParen }
+LefToken :: struct {
+	kind:       LefTokenKind,
+	start, end: int, // Raw source span, including any quotes or identifier escape.
+	line:       u32,
+}
+LefCursor :: struct {
+	lexer:     Lexer,
+	token:     LefToken,
+	has_token: bool,
+}
+
+lef_is_digit :: #force_inline proc(c: byte) -> bool { return '0' <= c && c <= '9' }
+
+lef_next_token :: proc(l: ^Lexer) -> LefToken {
 	for {
 		lexer_skip_newlines_and_whitespaces(l)
 		if lexer_peek(l) != LEF_COMMENT { break }
-		for l.idx < len(l.src) && lexer_peek(l) != NEWLINE { lexer_advance(l) }
+		for l.idx < len(l.src) && lexer_peek(l) != '\n' && lexer_peek(l) != '\r' { lexer_advance(l) }
+	}
+	t := LefToken{start = l.idx, end = l.idx, line = l.newlines + 1}
+	if l.idx == len(l.src) { return t }
+	c := lexer_peek(l)
+	switch {
+	case c == '"':
+		t.kind = .Quoted
+		lexer_scan_double_quote_wrapped_string(l)
+	case lexer_is_ident_start(c) || c == '\\':
+		t.kind = .Ident
+		for l.idx < len(l.src) {
+			ch := lexer_peek(l)
+			if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';' || ch == '(' || ch == ')' || ch == '#' { break }
+			if ch == '\\' && l.idx+1 < len(l.src) { lexer_advance(l) }
+			lexer_advance(l)
+		}
+	case lef_is_digit(c) || c == '.' || c == '-' || c == '+':
+		t.kind = .Number
+		if c == '-' || c == '+' { lexer_advance(l) }
+		start := l.idx
+		for lef_is_digit(lexer_peek(l)) { lexer_advance(l) }
+		digits := l.idx - start
+		if lexer_peek(l) == '.' {
+			lexer_advance(l)
+			for lef_is_digit(lexer_peek(l)) { lexer_advance(l); digits += 1 }
+		}
+		lexer_ensure(l, digits > 0, "Expected decimal number")
+		if lexer_peek(l) == 'e' || lexer_peek(l) == 'E' {
+			lexer_advance(l)
+			if lexer_peek(l) == '+' || lexer_peek(l) == '-' { lexer_advance(l) }
+			lexer_ensure(l, lef_is_digit(lexer_peek(l)), "Expected decimal exponent")
+			for lef_is_digit(lexer_peek(l)) { lexer_advance(l) }
+		}
+	case c == ';': t.kind = .Semicolon; lexer_advance(l)
+	case c == '(': t.kind = .LParen; lexer_advance(l)
+	case c == ')': t.kind = .RParen; lexer_advance(l)
+	case: lexer_panic(l, "Unexpected LEF character")
+	}
+	t.end = l.idx
+	return t
+}
+
+lef_peek :: #force_inline proc(l: ^LefCursor) -> LefToken {
+	if !l.has_token { l.token = lef_next_token(&l.lexer); l.has_token = true }
+	return l.token
+}
+
+lef_expect :: #force_inline proc(l: ^LefCursor, kind: LefTokenKind, keyword := true) -> string {
+	t := lef_peek(l)
+	if t.kind != kind { lef_panic(l, fmt.tprintf("Expected %v, found %v", kind, t.kind)) }
+	l.has_token = false
+	text := string(l.lexer.src[t.start:t.end])
+	if kind == .Quoted { return text[1:len(text)-1] }
+	if kind == .Ident && keyword {
+		for &c in l.lexer.src[t.start:t.end] { if c >= 'a' && c <= 'z' { c -= 32 } }
+	}
+	return text
+}
+
+lef_name :: #force_inline proc(l: ^LefCursor) -> string { return lef_expect(l, .Ident, keyword = false) }
+
+lef_layer_ref :: proc(l: ^LefCursor, db: ^LefDatabase, allow_unresolved := false) -> LefLayerIndex {
+	name := lef_name(l)
+	id, found := db.layer_ids[name]
+	if !found && allow_unresolved {
+		id = LefLayerIndex(len(db.layers))
+		db.layer_ids[name] = id
+		append(&db.layers, LefLayer{name = name})
+	} else if !found || (!allow_unresolved && db.layers[id].layer_data == nil) {
+		lef_panic(l, fmt.tprint("Undefined layer", name))
+	}
+	return id
+}
+
+lef_panic :: proc(l: ^LefCursor, err_msg: string) {
+	panic(fmt.tprintf("%s at byte %d in '%s' on line %d", err_msg, l.token.start, l.lexer.filepath, l.token.line))
+}
+
+lef_ensure :: #force_inline proc(l: ^LefCursor, condition: bool, err_msg: string) {
+	if !condition {
+		lef_panic(l, err_msg)
 	}
 }
 
-lef_handle_statement :: proc(l: ^Lexer, lef_database: ^LefDatabase, allocator: mem.Allocator = context.temp_allocator) {
-	ident := lexer_scan_ident_ascii_upper(l)
-	lef_skip_whitespace_and_comments(l)
+lef_handle_statement :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: mem.Allocator = context.temp_allocator) {
+	ident := lef_expect(l, .Ident)
 	switch ident {
 	case "VERSION": lef_set_config_version(l, lef_database)
 	case "BUSBITCHARS": lef_set_config_bus_bit_chars(l, lef_database)
@@ -589,122 +707,131 @@ lef_handle_statement :: proc(l: ^Lexer, lef_database: ^LefDatabase, allocator: m
 	case "USEMINSPACING": lef_set_config_use_min_spacing(l, lef_database)
 	case "CLEARANCEMEASURE": lef_set_config_clearance_measure(l, lef_database)
 	case "PROPERTYDEFINITIONS": lef_set_config_property_definitions(l, lef_database)
-	case "FIXEDMASK": lef_database.fixed_mask = true // true if statement exists
+	case "FIXEDMASK": lef_database.fixed_mask = true; lef_consume_statement_end(l)
+	case "NAMESCASESENSITIVE":
+		lef_ensure(l, lef_expect(l, .Ident) == "ON", "Only case-sensitive LEF names supported")
+		lef_consume_statement_end(l)
+	case "NOWIREEXTENSIONATPIN": // Obsolete since 5.6; accepted by the reference reader.
+		setting := lef_expect(l, .Ident)
+		lef_ensure(l, setting == "ON" || setting == "OFF", "Expected ON or OFF")
+		lef_consume_statement_end(l)
 	case "LAYER": lef_create_layer(l, lef_database, allocator)
 	case "MAXVIASTACK": // Parse int + check if lower/upper bound given else applies to all
-	case "VIA": lef_create_via(l, lef_database, allocator)
-	case "VIARULE": lef_create_viarule(l, lef_database, allocator)
-	case "NONDEFAULTRULE": // Parse non-default rules
+	case "VIA": lef_create_via(l, lef_database)
+	case "VIARULE": lef_create_viarule(l, lef_database)
+	case "NONDEFAULTRULE": lef_read_ndr(l, lef_database, allocator)
+	case "SPACING":
+		for {
+			keyword := lef_expect(l, .Ident)
+			if keyword == "END" { break }
+			lef_ensure(l, keyword == "SAMENET", "Expected SAMENET")
+			r: LefSameNetSpacing
+			for &layer in r.layers { layer = lef_layer_ref(l, lef_database) }
+			r.spacing = lef_scan_distance(l, lef_database)
+			if lef_peek(l).kind == .Ident { lef_ensure(l, lef_expect(l, .Ident) == "STACK", "Expected STACK"); r.stack = true }
+			lef_consume_statement_end(l)
+			append(&lef_database.same_net_spacing, r)
+		}
+		lef_ensure(l, lef_expect(l, .Ident) == "SPACING", "Expected END SPACING")
 	case "SITE": lef_create_macro_placement_site(l, lef_database)
 	case "MACRO": lef_create_macro(l, lef_database, allocator)
 	case "BEGINEXT": // Parse from BEGINEXT to ENDEXT
-	case "END": lef_consume_section_end(l, "LIBRARY")
-	case: lexer_panic(l = l, err_msg = fmt.tprintf("Found unimplemented keyword %s", ident))
+	case "END": lef_ensure(l, lef_expect(l, .Ident) == "LIBRARY", "Expected END LIBRARY")
+	case: lef_panic(l = l, err_msg = fmt.tprintf("Found unimplemented keyword %s", ident))
 	}
 }
 
 /* Start set config functions */
 
-lef_set_config_bus_bit_chars :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
-	delimiters := lexer_scan_double_quote_wrapped_string(l)
-	lexer_ensure(l = l, condition = len(delimiters) == 2, err_msg = "Found more than 2 chars in bus bit chars")
+lef_set_config_bus_bit_chars :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	delimiters := lef_expect(l, .Quoted)
+	lef_ensure(l = l, condition = len(delimiters) == 2, err_msg = "Found more than 2 chars in bus bit chars")
 	lef_database.bus_bit_chars[0] = delimiters[0]
 	lef_database.bus_bit_chars[1] = delimiters[1]
 	lef_consume_statement_end(l)
 }
 
-lef_set_config_divider_char :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
-	divider := lexer_scan_double_quote_wrapped_string(l)
-	lexer_ensure(l = l, condition = len(divider) == 1, err_msg = "Divider should be a single char")
+lef_set_config_divider_char :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	divider := lef_expect(l, .Quoted)
+	lef_ensure(l = l, condition = len(divider) == 1, err_msg = "Divider should be a single char")
 	lef_database.divider_char = divider[0]
 	lef_consume_statement_end(l)
 }
 
-lef_set_config_version :: #force_inline proc(l: ^Lexer, lef_database: ^LefDatabase) {
-	major_version := lexer_peek(l)
-	lexer_advance(l)
-	lexer_consume(l, DOT)
-	minor_version := lexer_peek(l)
-	lexer_advance(l)
-	if lexer_peek(l) == DOT { lexer_consume(l, DOT) } 	// we don't care about sub minor versions for now
-	switch major_version {
-	case '5': lef_database.version = .LEF_58 // TODO(rahul) : Handle minor versions
+lef_set_config_version :: #force_inline proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	version := lef_expect(l, .Number)
+	lef_ensure(l, len(version) >= 3 && version[1] == '.', "Expected major.minor version")
+	for i in 2 ..< len(version) { lef_ensure(l, lef_is_digit(version[i]), "Invalid minor version") }
+	switch version[0] {
+	case '5': lef_database.version = .LEF_57 if version == "5.7" else .LEF_58
 	case '6': lef_database.version = .LEF_60 // TODO(rahul) : Handle minor versions
-	case: lexer_panic(l, "We don't handle the lef version used")
+	case: lef_panic(l, "We don't handle the lef version used")
 	}
 	lef_consume_statement_end(l)
 }
 
 // TODO(rahul): this function is only stubbed for now, fix it for all cases
-lef_set_config_property_definitions :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
+lef_set_config_property_definitions :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	set_prop_def_loop: for {
 		prop_def: LefPropertyDefinitions = {}
-		lef_skip_whitespace_and_comments(l)
-		object_type := lexer_scan_ident_ascii_upper(l)
-		lef_skip_whitespace_and_comments(l)
+		object_type := lef_expect(l, .Ident)
 		if object_type == "END" {
-			lef_consume_section_end(l, "PROPERTYDEFINITIONS")
+			lef_ensure(l, lef_expect(l, .Ident) == "PROPERTYDEFINITIONS", "Expected END PROPERTYDEFINITIONS")
 			break set_prop_def_loop
 		}
 		value, ok := reflect.enum_from_name(LefPropertyDefinitionObjectType, object_type)
-		lexer_ensure(l, ok, "Unknown property definition object type")
+		lef_ensure(l, ok, "Unknown property definition object type")
 		prop_def.object_type = value
-		prop_def.property_name = lexer_scan_ident_ascii_upper(l)
-		lef_skip_whitespace_and_comments(l)
-		property_type := lexer_scan_ident_ascii_upper(l)
+		prop_def.property_name = lef_name(l)
+		property_type := lef_expect(l, .Ident)
 		switch property_type {
 		case "INTEGER": prop_def.property_type = int{}
 		case "REAL": prop_def.property_type = f64{}
 		case "STRING": prop_def.property_type = string{}
-		case: lexer_panic(l, "Unknown property definition property type")
+		case: lef_panic(l, "Unknown property definition property type")
 		}
-		lef_skip_whitespace_and_comments(l)
-		prop_def.value = lexer_scan_ident_ascii_upper(l) if lexer_peek(l) != SEMICOLON else ""
-		lef_skip_whitespace_and_comments(l)
+		kind := lef_peek(l).kind
+		if kind == .Ident || kind == .Quoted || kind == .Number { prop_def.value = lef_expect(l, kind) }
 		lef_consume_statement_end(l)
 		append(&lef_database.property_definitions, prop_def)
 	}
 }
 
-lef_set_config_units :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
+lef_set_config_units :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	set_units_loop: for {
-		lef_skip_whitespace_and_comments(l)
-		unit_string := lexer_scan_ident_ascii_upper(l)
-		lef_skip_whitespace_and_comments(l)
+		unit_string := lef_expect(l, .Ident)
 		if unit_string == "END" {
-			lef_consume_section_end(l, "UNITS")
+			lef_ensure(l, lef_expect(l, .Ident) == "UNITS", "Expected END UNITS")
 			break set_units_loop
 		}
 		unit_kind, ok := reflect.enum_from_name(LefUnitType, unit_string)
-		lexer_ensure(l, ok, fmt.tprint("Unkown unit type", unit_string))
-		unit_name := lexer_scan_ident_ascii_upper(l)
-		lexer_ensure(l = l, condition = unit_name == LEF_EXPECTED_UNITS[unit_kind], err_msg = "Wrong unit for type")
-		lef_skip_whitespace_and_comments(l)
+		if !ok { lef_panic(l, fmt.tprint("Unkown unit type", unit_string)) }
+		unit_name := lef_expect(l, .Ident)
+		lef_ensure(l = l, condition = unit_name == LEF_EXPECTED_UNITS[unit_kind], err_msg = "Wrong unit for type")
 		value := lef_scan_decimal_scaled_i64(l, 1)
-		lexer_ensure(l, value > 0, "Unit conversion factor must be positive")
+		lef_ensure(l, value > 0, "Unit conversion factor must be positive")
 		lef_database.units[unit_kind] = LefUnit(value)
 		lef_consume_statement_end(l)
 	}
 }
 
-lef_set_config_manufacturing_grid :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
+lef_set_config_manufacturing_grid :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	dbu_per_micron := i64(lef_database.units[.DATABASE])
-	lexer_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede MANUFACTURINGGRID")
+	lef_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede MANUFACTURINGGRID")
 	lef_database.manufacturing_grid_value = LefDistance(lef_scan_decimal_scaled_i64(l, dbu_per_micron))
-	lexer_ensure(l, lef_database.manufacturing_grid_value > 0, "Manufacturing grid must be positive")
+	lef_ensure(l, lef_database.manufacturing_grid_value > 0, "Manufacturing grid must be positive")
 	lef_consume_statement_end(l)
 }
 
-lef_set_config_clearance_measure :: #force_inline proc(l: ^Lexer, lef_database: ^LefDatabase) {
-	lef_database.clearance_measure = .MAXXY if lexer_scan_ident_ascii_upper(l) == "MAXXY" else .EUCLIDEAN
+lef_set_config_clearance_measure :: #force_inline proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	lef_database.clearance_measure = .MAXXY if lef_expect(l, .Ident) == "MAXXY" else .EUCLIDEAN
 	lef_consume_statement_end(l)
 }
 
-lef_set_config_use_min_spacing :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
-	lexer_ensure(l = l, condition = lexer_scan_ident_ascii_upper(l) == "OBS", err_msg = "No OBS keyword after USEMINSPACING")
-	lef_skip_whitespace_and_comments(l)
-	min_spacing_bool := lexer_scan_ident_ascii_upper(l)
-	lexer_ensure(l = l, condition = (min_spacing_bool == "ON" || min_spacing_bool == "OFF"), err_msg = "obs is something other than on/off")
+lef_set_config_use_min_spacing :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	lef_ensure(l = l, condition = lef_expect(l, .Ident) == "OBS", err_msg = "No OBS keyword after USEMINSPACING")
+	min_spacing_bool := lef_expect(l, .Ident)
+	lef_ensure(l = l, condition = (min_spacing_bool == "ON" || min_spacing_bool == "OFF"), err_msg = "obs is something other than on/off")
 	lef_database.use_min_spacing = (min_spacing_bool == "ON")
 	lef_consume_statement_end(l)
 }
@@ -732,126 +859,121 @@ lef_set_config_use_min_spacing :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
 // ROWPATTERN Fsite N Lsite N Lsite FS ; #Pattern of F + L + flipped L
 // SIZE 16.0 BY 7.0 ; #Width = width(F + L + L)
 // END mySite
-lef_create_macro_placement_site :: proc(l: ^Lexer, lef_database: ^LefDatabase) {
+lef_create_macro_placement_site :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	created_site := LefPlacementSite {
-		site_name = LefPlacementSiteName(lexer_scan_ident_ascii_upper(l)),
+		site_name = LefPlacementSiteName(lef_name(l)),
 	}
 	placement_loop: for {
-		lef_skip_whitespace_and_comments(l)
-		placement_keyword := lexer_scan_ident_ascii_upper(l)
-		lef_skip_whitespace_and_comments(l)
+		placement_keyword := lef_expect(l, .Ident)
 		switch placement_keyword {
 		case "CLASS":
-			placement_class := lexer_scan_ident_ascii_upper(l)
-			lexer_ensure(l = l, condition = placement_class == "CORE" || placement_class == "PAD", err_msg = "Unexpected placement class")
+			placement_class := lef_expect(l, .Ident)
+			lef_ensure(l = l, condition = placement_class == "CORE" || placement_class == "PAD", err_msg = "Unexpected placement class")
 			created_site.site_class = .CORE if placement_class == "CORE" else .PAD
 		case "SIZE":
 			dbu_per_micron := i64(lef_database.units[.DATABASE])
-			lexer_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede SITE SIZE")
+			lef_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede SITE SIZE")
 			created_site.size.size_width_dbu = lef_scan_distance(l, lef_database)
-			lef_skip_whitespace_and_comments(l)
-			by_keyword := lexer_scan_ident_ascii_upper(l)
-			lexer_ensure(l = l, condition = by_keyword == "BY", err_msg = "No BY keyword between width/length")
+			by_keyword := lef_expect(l, .Ident)
+			lef_ensure(l = l, condition = by_keyword == "BY", err_msg = "No BY keyword between width/length")
 			created_site.size.size_height_dbu = lef_scan_distance(l, lef_database)
 		case "SYMMETRY": symmetry_loop: for {
-					lef_skip_whitespace_and_comments(l)
-					if lexer_peek(l) == SEMICOLON { break symmetry_loop }
-					sym_type := lexer_scan_ident_ascii_upper(l)
+					if lef_peek(l).kind == .Semicolon { break symmetry_loop }
+					sym_type := lef_expect(l, .Ident)
 					sym_type_enum, ok := reflect.enum_from_name(LefPlacementSiteSymmetry, sym_type)
-					lexer_ensure(l, ok, fmt.tprint("Invalid symmetry type", sym_type))
+					if !ok { lef_panic(l, fmt.tprint("Invalid symmetry type", sym_type)) }
 					created_site.symmetry |= sym_type_enum
 				}
-		case "ROWPATTERN": for i := 0; i <= 15 && lexer_peek(l) != SEMICOLON; i += 1 {
-					previous_site_name := LefPlacementSiteName(lexer_scan_ident_ascii_upper(l)) // we need to ensure len(row_pattern) == 0 for all
-					lef_skip_whitespace_and_comments(l)
-					site_orient_str := lexer_scan_ident_ascii_upper(l)
+		case "ROWPATTERN": for i := 0; i <= 15 && lef_peek(l).kind != .Semicolon; i += 1 {
+					previous_site_name := LefPlacementSiteName(lef_name(l))
+					site_orient_str := lef_expect(l, .Ident)
 					previous_site_orient, ok := reflect.enum_from_name(LefPlacementSiteOrient, site_orient_str)
-					lexer_ensure(l, ok, fmt.tprint("Unknown site orient", site_orient_str))
+					if !ok { lef_panic(l, fmt.tprint("Unknown site orient", site_orient_str)) }
 					created_site.row_pattern[i] = LefPlacementSiteRowPattern {
 						previous_site_name   = previous_site_name,
 						previous_site_orient = previous_site_orient,
 					}
-					lef_skip_whitespace_and_comments(l)
 				}
 		case "END":
 			lef_consume_section_end(l, string(created_site.site_name))
 			break placement_loop
-		case: lexer_panic(l, fmt.tprint("Unhandled keyword", placement_keyword, "in create_macro_placement for site", created_site.site_name))
+		case: lef_panic(l, fmt.tprint("Unhandled keyword", placement_keyword, "in create_macro_placement for site", created_site.site_name))
 		}
 		lef_consume_statement_end(l)
+	}
+	for &site in lef_database.placement_sites {
+		if site.unresolved && site.site_name == created_site.site_name { site = created_site; return }
 	}
 	append(&lef_database.placement_sites, created_site)
 }
 
-lef_create_macro :: proc(l: ^Lexer, lef_database: ^LefDatabase, allocator: mem.Allocator) {
+lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: mem.Allocator) {
 	/* Scan macro name and other things within MACRO section and create / append to dynamic macro array */
-	lef_skip_whitespace_and_comments(l)
 	macro := LefMacro {
-		name        = lexer_scan_ident_ascii_upper(l),
+		name        = lef_name(l),
 		class       = .CORE, // default class
 		fixed_mask  = false, // default
 		pins        = make([dynamic]LefMacroPin, allocator),
-		obstruction = make([dynamic]LefMacroObstructionLayerGeometry, allocator),
+		site        = -1,
+		properties  = make([dynamic]LefProperty, 0, 0, allocator),
 	}
-	lef_skip_whitespace_and_comments(l)
 	macro_loop: for {
-		keyword := lexer_scan_ident_ascii_upper(l)
+		keyword := lef_expect(l, .Ident)
 		switch keyword {
 		case "CLASS":
-			lef_skip_whitespace_and_comments(l)
-			class := lexer_scan_ident_ascii_upper(l)
-			lef_skip_whitespace_and_comments(l)
-			if lexer_peek(l) != SEMICOLON {
-				subclass := lexer_scan_ident_ascii_upper(l)
-				class = fmt.tprintf("%s_%s", class, subclass)
+			class := lef_expect(l, .Ident)
+			class_name: [64]byte // All LefMacroClass enum names fit in this stack buffer.
+			if lef_peek(l).kind != .Semicolon {
+				subclass := lef_expect(l, .Ident)
+				lef_ensure(l, len(class) + len(subclass) + 1 <= len(class_name), "Unknown macro class")
+				class = fmt.bprintf(class_name[:], "%s_%s", class, subclass)
 			}
 			value, ok := reflect.enum_from_name(LefMacroClass, class)
-			lexer_ensure(l, ok, fmt.tprintf("Unknown macro class %s", class))
+			if !ok { lef_panic(l, fmt.tprintf("Unknown macro class %s", class)) }
 			macro.class = value
 		case "ORIGIN":
 			// TODO(rahul): Fix this implementation, cz origin shifts macro so its not a distance
-			lef_skip_whitespace_and_comments(l)
 			macro.origin[0] = lef_scan_distance(l, lef_database)
-			lef_skip_whitespace_and_comments(l)
 			macro.origin[1] = lef_scan_distance(l, lef_database)
 		case "FIXEDMASK": macro.fixed_mask = true
 		case "SYMMETRY": symmetry_loop: for {
-					lef_skip_whitespace_and_comments(l)
-					if lexer_peek(l) == SEMICOLON { break symmetry_loop }
-					sym_type := lexer_scan_ident_ascii_upper(l)
+					if lef_peek(l).kind == .Semicolon { break symmetry_loop }
+					sym_type := lef_expect(l, .Ident)
 					sym_type_enum, ok := reflect.enum_from_name(LefPlacementSiteSymmetry, sym_type)
-					lexer_ensure(l, ok, fmt.tprint("Invalid symmetry type", sym_type))
+					if !ok { lef_panic(l, fmt.tprint("Invalid symmetry type", sym_type)) }
 					macro.symmetry |= sym_type_enum
 				}
 		case "SITE":
-			lef_skip_whitespace_and_comments(l)
-			placement_site_name := LefPlacementSiteName(lexer_scan_ident_ascii_upper(l))
-			for site in lef_database.placement_sites { if placement_site_name == site.site_name { macro.site = site } }
-			lexer_ensure(l, macro.site != LefPlacementSite{}, "Site not found")
+			placement_site_name := LefPlacementSiteName(lef_name(l))
+			macro.site = -1
+			for site, i in lef_database.placement_sites { if placement_site_name == site.site_name { macro.site = i; break } }
+			if macro.site < 0 {
+				macro.site = len(lef_database.placement_sites)
+				append(&lef_database.placement_sites, LefPlacementSite{site_name = placement_site_name, unresolved = true})
+			}
 		case "FOREIGN":
-			lef_skip_whitespace_and_comments(l)
-			macro.foreign_cell.name = lexer_scan_ident_ascii_upper(l)
-			lef_skip_whitespace_and_comments(l)
-			if lexer_peek(l) != SEMICOLON {
+			macro.foreign_cell.name = lef_name(l)
+			if lef_peek(l).kind != .Semicolon {
 				macro.foreign_cell.points[0] = lef_scan_distance(l, lef_database)
-				lef_skip_whitespace_and_comments(l)
 				macro.foreign_cell.points[1] = lef_scan_distance(l, lef_database)
 			}
 		case "SIZE":
 			dbu_per_micron := i64(lef_database.units[.DATABASE])
-			lexer_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede SITE SIZE")
+			lef_ensure(l, dbu_per_micron > 0, "DATABASE MICRONS must precede SITE SIZE")
 			macro.size.size_width_dbu = lef_scan_distance(l, lef_database)
-			lef_skip_whitespace_and_comments(l)
-			by_keyword := lexer_scan_ident_ascii_upper(l)
-			lexer_ensure(l = l, condition = by_keyword == "BY", err_msg = "No BY keyword between width/length")
+			by_keyword := lef_expect(l, .Ident)
+			lef_ensure(l = l, condition = by_keyword == "BY", err_msg = "No BY keyword between width/length")
 			macro.size.size_height_dbu = lef_scan_distance(l, lef_database)
 		case "PIN":
-			lef_add_pin_to_macro(l, lef_database, &macro, allocator)
+			lef_add_pin_to_macro(l, lef_database, &macro)
 			continue macro_loop
 		case "OBS":
-			lef_add_obs_to_macro(l, lef_database, &macro, allocator)
+			macro.obstruction = lef_read_geometries(l, lef_database)
 			continue macro_loop
+		case "PROPERTY":
+			lef_read_properties(l, lef_database, .MACRO, &macro.properties)
 		case "END": break macro_loop
+		case: lef_panic(l, fmt.tprint("Unsupported MACRO statement", keyword))
 		}
 		lef_consume_statement_end(l)
 	}
@@ -859,32 +981,57 @@ lef_create_macro :: proc(l: ^Lexer, lef_database: ^LefDatabase, allocator: mem.A
 	append(&lef_database.macros, macro)
 }
 
-lef_add_pin_to_macro :: proc(l: ^Lexer, lef_database: ^LefDatabase, macro: ^LefMacro, allocator: mem.Allocator) {
-	lef_skip_whitespace_and_comments(l)
+lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^LefMacro) {
 	pin := LefMacroPin {
-		name  = lexer_scan_ident_ascii_upper(l),
-		ports = make([dynamic]LefMacroPinPort, allocator),
+		name  = lef_name(l),
+		ports = {first = len(lef_database.ports)},
+		antenna_areas = {first = len(lef_database.pin_antenna_areas)},
 	}
-	lef_skip_whitespace_and_comments(l)
+	model := LefAntennaModel.OXIDE1
 	pin_loop: for {
-		keyword := lexer_scan_ident_ascii_upper(l)
+		keyword := lef_expect(l, .Ident)
 		switch keyword {
 		case "DIRECTION":
-			lef_skip_whitespace_and_comments(l)
-			pin_direction_string := lexer_scan_ident_ascii_upper(l)
+			pin_direction_string := lef_expect(l, .Ident)
 			pin_direction, ok := reflect.enum_from_name(LefMacroPinDirection, pin_direction_string)
-			lexer_ensure(l, ok, fmt.tprintf("Couldn't find macro pin direction %s for macro % pin %s", pin_direction_string, macro.name, pin.name))
+			if !ok { lef_panic(l, fmt.tprint("Unknown pin direction", pin_direction_string)) }
+			pin.direction = pin_direction
+		case "SHAPE":
+			shape, ok := reflect.enum_from_name(type_of(pin.shape), lef_expect(l, .Ident))
+			lef_ensure(l, ok, "Expected ABUTMENT, RING or FEEDTHRU")
+			pin.shape = shape
+		case "NETEXPR": pin.net_expr = lef_expect(l, .Quoted)
+		case "ANTENNAMODEL": model = lef_read_oxide(l)
+		case "ANTENNAGATEAREA", "ANTENNADIFFAREA", "ANTENNAPARTIALCUTAREA", "ANTENNAPARTIALMETALAREA", "ANTENNAPARTIALMETALSIDEAREA", "ANTENNAMAXAREACAR", "ANTENNAMAXCUTCAR", "ANTENNAMAXSIDEAREACAR":
+			entry := LefPinAntennaArea{model = .All, layer = -1}
+			entry.kind, _ = reflect.enum_from_name(type_of(entry.kind), keyword)
+			switch keyword {
+			case "ANTENNAMAXAREACAR", "ANTENNAMAXCUTCAR", "ANTENNAMAXSIDEAREACAR":
+				entry.model = model
+				entry.ratio = lef_scan_layer_real(l)
+				lef_ensure(l, lef_peek(l).kind == .Ident, "Antenna CAR requires LAYER")
+			case "ANTENNAGATEAREA": entry.model = model; entry.area = lef_scan_area(l, lef_database)
+			case: entry.area = lef_scan_area(l, lef_database)
+			}
+			if lef_peek(l).kind != .Semicolon {
+				lef_ensure(l, lef_expect(l, .Ident) == "LAYER", "Expected LAYER")
+				entry.layer = lef_layer_ref(l, lef_database)
+			}
+			append(&lef_database.pin_antenna_areas, entry)
+			pin.antenna_areas.count += 1
 		case "USE":
-			lef_skip_whitespace_and_comments(l)
-			use_str := lexer_scan_ident_ascii_upper(l)
+			use_str := lef_expect(l, .Ident)
 			use_enum, ok := reflect.enum_from_name(LefMacroPinUse, use_str)
-			lexer_ensure(l, ok, "Failed to convert use enum for pin usage")
+			lef_ensure(l, ok, "Failed to convert use enum for pin usage")
 			pin.use = use_enum
 		case "PORT":
-			lef_add_port_to_macro_pin(l, lef_database, macro, &pin, allocator)
+			port: LefPort
+			port.shapes = lef_read_geometries(l, lef_database, &port.class)
+			append(&lef_database.ports, port)
+			pin.ports.count += 1
 			continue pin_loop
 		case "END": break pin_loop
-		case: lexer_panic(l, fmt.tprintf("Unhandled keyword %s for pin %s for macro %s", keyword, pin.name, macro.name))
+		case: lef_panic(l, fmt.tprintf("Unhandled keyword %s for pin %s for macro %s", keyword, pin.name, macro.name))
 		}
 		lef_consume_statement_end(l)
 	}
@@ -892,76 +1039,56 @@ lef_add_pin_to_macro :: proc(l: ^Lexer, lef_database: ^LefDatabase, macro: ^LefM
 	append(&macro.pins, pin)
 }
 
-lef_add_port_to_macro_pin :: proc(l: ^Lexer, lef_database: ^LefDatabase, macro: ^LefMacro, pin: ^LefMacroPin, allocator: mem.Allocator) {
-	lef_skip_whitespace_and_comments(l)
-	port := LefMacroPinPort {
-		points = make([dynamic]LefDistance, allocator),
-	}
-	pin_port_loop: for {
-		keyword := lexer_scan_ident_ascii_upper(l)
+// LEF 6.0, Layer Geometries: each LAYER applies to subsequent shapes in this PORT or OBS.
+lef_read_geometries :: proc(l: ^LefCursor, db: ^LefDatabase, class: ^LefPortClass = nil) -> LefRange {
+	first := len(db.shapes)
+	layer := LefLayerIndex(-1)
+	override := -1
+	for {
+		keyword := lef_expect(l, .Ident)
 		switch keyword {
+		case "CLASS":
+			lef_ensure(l, class != nil && layer == -1, "Expected CLASS at start of PORT")
+			value, ok := reflect.enum_from_name(LefPortClass, lef_expect(l, .Ident))
+			lef_ensure(l, ok, "Expected NONE, CORE or BUMP")
+			class^ = value
 		case "LAYER":
-			lef_skip_whitespace_and_comments(l)
-			layer_name := lexer_scan_ident_ascii_upper(l)
-			for &layer in lef_database.layers { if layer.name == layer_name { port.layer = &layer } }
-			lexer_ensure(l, port.layer != nil, fmt.tprint("Unable to find layer", layer_name))
-		case "RECT", "POLYGON": for lexer_peek(l) != SEMICOLON {
-					lef_skip_whitespace_and_comments(l)
-					point := lef_scan_distance(l, lef_database)
-					append(&port.points, point)
-					lef_skip_whitespace_and_comments(l)
-				}
-		case "END":
-			lef_skip_whitespace_and_comments(l)
-			break pin_port_loop
-		}
-		lef_consume_statement_end(l)
-	}
-	append(&pin.ports, port)
-}
-
-lef_add_obs_to_macro :: proc(l: ^Lexer, lef_database: ^LefDatabase, macro: ^LefMacro, allocator: mem.Allocator) {
-	lef_skip_whitespace_and_comments(l)
-	obstruction: LefMacroObstructionLayerGeometry
-	obs_loop: for {
-		keyword := lexer_scan_ident_ascii_upper(l)
-		switch keyword {
-		case "LAYER":
-			if obstruction.layer != nil { append(&macro.obstruction, obstruction) }
-			obstruction = LefMacroObstructionLayerGeometry {
-				points = make([dynamic][dynamic]LefDistance, allocator),
+			layer = lef_layer_ref(l, db, allow_unresolved = true)
+			override = -1
+			if lef_peek(l).kind != .Semicolon {
+				lef_ensure(l, lef_expect(l, .Ident) == "SPACING", "Expected layer SPACING")
+				override = len(db.geometry_spacing)
+				append(&db.geometry_spacing, LefGeometrySpacing{{len(db.shapes), 0}, lef_scan_distance(l, db)})
 			}
-			lef_skip_whitespace_and_comments(l)
-			layer_name := lexer_scan_ident_ascii_upper(l)
-			for &layer in lef_database.layers { if layer.name == layer_name { obstruction.layer = &layer } }
-			lexer_ensure(l, obstruction.layer != nil, fmt.tprint("Unable to find layer", layer_name))
 		case "RECT", "POLYGON":
-			lexer_ensure(l, obstruction.layer != nil, "OBS geometry must follow LAYER")
-			points := make([dynamic]LefDistance, allocator)
-			for lexer_peek(l) != SEMICOLON {
-				lef_skip_whitespace_and_comments(l)
-				point := lef_scan_distance(l, lef_database)
-				append(&points, point)
-				lef_skip_whitespace_and_comments(l)
-			}
-			append(&obstruction.points, points)
-		case "END":
-			lef_skip_whitespace_and_comments(l)
-			break obs_loop
-		case: lexer_panic(l, fmt.tprintf("Unhandled OBS keyword %s for macro %s", keyword, macro.name))
+			append(&db.shapes, lef_read_shape(l, db, layer, keyword))
+			if override >= 0 { db.geometry_spacing[override].shapes.count += 1 }
+		case "END": return {first, len(db.shapes)-first}
+		case: lef_panic(l, fmt.tprint("Unsupported layer geometry", keyword))
 		}
 		lef_consume_statement_end(l)
 	}
-	append(&macro.obstruction, obstruction)
 }
 
-lef_create_layer :: proc(l: ^Lexer, lef_database: ^LefDatabase, lef_allocator: mem.Allocator) {
+lef_read_shape :: proc(l: ^LefCursor, db: ^LefDatabase, layer: LefLayerIndex, keyword: string) -> LefShape {
+	lef_ensure(l, layer >= 0, "Geometry must follow LAYER")
+	start := len(db.points)
+	for lef_peek(l).kind != .Semicolon {
+		x := lef_scan_distance(l, db)
+		y := lef_scan_distance(l, db)
+		append(&db.points, [2]LefDistance{x, y})
+	}
+	n := len(db.points)-start
+	lef_ensure(l, n == 2 if keyword == "RECT" else n >= 3, "Invalid number of geometry points")
+	return {layer, {start, n}}
+}
+
+lef_create_layer :: proc(l: ^LefCursor, lef_database: ^LefDatabase, lef_allocator: mem.Allocator) {
+	context.allocator = lef_allocator // all nested rule lists live with the database
 	new_layer: LefLayer
-	new_layer.name = lexer_scan_ident_ascii_upper(l)
-	lef_skip_whitespace_and_comments(l)
-	lexer_ensure(l = l, condition = lexer_scan_ident_ascii_upper(l) == "TYPE", err_msg = "Layer type not defined right after LAYER keyword")
-	lef_skip_whitespace_and_comments(l)
-	layer_type := lexer_scan_ident_ascii_upper(l)
+	new_layer.name = lef_name(l)
+	lef_ensure(l = l, condition = lef_expect(l, .Ident) == "TYPE", err_msg = "Layer type not defined right after LAYER keyword")
+	layer_type := lef_expect(l, .Ident)
 	switch layer_type {
 	case "CUT": new_layer.layer_data = LefCutLayer{}
 	case "MASTERSLICE": new_layer.layer_data = LefMastersliceOverlapLayer {
@@ -972,7 +1099,7 @@ lef_create_layer :: proc(l: ^Lexer, lef_database: ^LefDatabase, lef_allocator: m
 			}
 	case "IMPLANT": new_layer.layer_data = LefImplantLayer{}
 	case "ROUTING": new_layer.layer_data = LefRoutingLayer{}
-	case: lexer_panic(l, "Unknown layer type")
+	case: lef_panic(l, "Unknown layer type")
 	}
 	lef_consume_statement_end(l)
 
@@ -981,418 +1108,464 @@ lef_create_layer :: proc(l: ^Lexer, lef_database: ^LefDatabase, lef_allocator: m
 	new_layer.mask = .SINGLE // not specified
 
 	layer_loop: for {
-		layer_property := lexer_scan_ident_ascii_upper(l)
+		layer_property := lef_expect(l, .Ident)
 		switch layer_property {
 		case "END": break layer_loop
+		case "TYPE": // ASAP7 restates M7's TYPE within the same layer.
+			lef_ensure(l, lef_expect(l, .Ident) == layer_type, "Conflicting layer TYPE")
 		case "MANUFACTURINGGRID": new_layer.manufacturing_grid = lef_scan_distance(l, lef_database) // override default
 		case "PROPERTY":
-			lef_skip_whitespace_and_comments(l)
-			prop_name := lexer_scan_ident_ascii_upper(l)
-			lef_skip_whitespace_and_comments(l)
-			prop_val := lexer_scan_double_quote_wrapped_string(l)
-			for &property in lef_database.property_definitions {
-				if prop_name == property.property_name {
-					new_layer.property = LefLayerProperty {
-						property_definition = &property,
-						value               = prop_val,
-					}
-				}
-			}
-			lexer_ensure(l, new_layer.property.property_definition != nil, "Property name not found")
+			lef_read_properties(l, lef_database, .LAYER, &new_layer.properties)
 		case "MASK":
-			lef_skip_whitespace_and_comments(l)
-			mask_num := lexer_peek(l)
-			lexer_ensure(l, mask_num == '2' || mask_num == '3', "Invalid mask num in layer")
-			new_layer.mask = .DOUBLE_MASK if mask_num == '2' else .TRIPLE_MASK
-			lexer_consume(l, mask_num)
+			mask_num := lef_expect(l, .Number)
+			lef_ensure(l, mask_num == "2" || mask_num == "3", "Invalid mask num in layer")
+			new_layer.mask = .DOUBLE_MASK if mask_num == "2" else .TRIPLE_MASK
 		case:
 			// If not any of common types, has to be layer data (or invalid type)
-			lef_skip_whitespace_and_comments(l)
 			switch &layer in new_layer.layer_data {
 			case LefCutLayer: switch layer_property {
-					case: lexer_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
-					case "SPACING": layer.min_spacing = lef_scan_distance(l, lef_database)
-					case "WIDTH": layer.min_width = lef_scan_distance(l, lef_database)
-					case "ENCLOSURE":
-						type := lexer_scan_ident_ascii_upper(l)
-						lef_skip_whitespace_and_comments(l)
-						overhang_1 := lef_scan_distance(l, lef_database)
-						lef_skip_whitespace_and_comments(l)
-						overhang_2 := lef_scan_distance(l, lef_database)
-						if type == "ABOVE" {
-							layer.enclosures[0] = overhang_1
-							layer.enclosures[1] = overhang_2
-						} else if type == "BELOW" {
-							layer.enclosures[2] = overhang_1
-							layer.enclosures[3] = overhang_2
+					case: lef_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
+					case "SPACING":
+						spacing := lef_scan_distance(l, lef_database)
+						if lef_peek(l).kind == .Semicolon { layer.min_spacing = spacing } else {
+							lef_ensure(l, lef_expect(l, .Ident) == "ADJACENTCUTS", "Expected ADJACENTCUTS")
+							cuts := lef_scan_decimal_scaled_i64(l, 1)
+							lef_ensure(l, cuts >= 2 && cuts <= 4, "Invalid adjacent cut count")
+							lef_ensure(l, lef_expect(l, .Ident) == "WITHIN", "Expected WITHIN")
+							append(&layer.adjacent, {int(cuts), lef_scan_distance(l, lef_database), spacing})
 						}
+					case "ARRAYSPACING":
+						lef_ensure(l, lef_expect(l, .Ident) == "CUTSPACING", "Expected CUTSPACING")
+						spacing := lef_scan_distance(l, lef_database)
+						for {
+							lef_ensure(l, lef_expect(l, .Ident) == "ARRAYCUTS", "Expected ARRAYCUTS")
+							cuts := lef_scan_decimal_scaled_i64(l, 1)
+							lef_ensure(l, cuts > 0 && lef_expect(l, .Ident) == "SPACING", "Expected positive cut count and SPACING")
+							append(&layer.array_spacing, {int(cuts), spacing, lef_scan_distance(l, lef_database)})
+							if lef_peek(l).kind == .Semicolon { break }
+						}
+					case "WIDTH": layer.min_width = lef_scan_distance(l, lef_database)
+					case "ENCLOSURE", "PREFERENCLOSURE":
+						enclosure := LefCutEnclosure{preferred = layer_property == "PREFERENCLOSURE"}
+						if lef_peek(l).kind == .Ident { switch lef_expect(l, .Ident) {
+						case "ABOVE": enclosure.side = .ABOVE
+						case "BELOW": enclosure.side = .BELOW
+						case: lef_panic(l, "Expected ABOVE or BELOW after ENCLOSURE")
+						} }
+						for &distance in enclosure.overhang { distance = lef_scan_distance(l, lef_database) }
+						if lef_peek(l).kind == .Ident {
+							lef_ensure(l, lef_expect(l, .Ident) == "WIDTH", "Expected enclosure WIDTH")
+							enclosure.min_width = lef_scan_distance(l, lef_database)
+						}
+						append(&layer.enclosures, enclosure)
 					case "RESISTANCE":
-						lexer_skip_newlines_and_whitespaces(l)
 						layer.resistance = lef_scan_resistance(l, lef_database)
-					case "ANTENNAMODEL", "ANTENNADIFFSIDEAREARATIO", "ANTENNADIFFAREARATIO":
-						lef_scan_antenna_properties(l, lef_database, &new_layer, layer_property)
-					case "DCCURRENTDENSITY":
+					case "ANTENNAMODEL", "ANTENNADIFFAREARATIO", "ANTENNAAREARATIO", "ANTENNACUMAREARATIO", "ANTENNACUMDIFFAREARATIO": lef_scan_antenna_properties(l, &new_layer, layer_property)
+					case "DCCURRENTDENSITY", "ACCURRENTDENSITY": lef_scan_layer_current_density(l, &new_layer, layer_property)
 					}
 			case LefImplantLayer: switch layer_property {
-					case: lexer_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
+					case: lef_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
 					}
 			case LefRoutingLayer: switch layer_property {
 					case "DIRECTION":
-						direction := lexer_scan_ident_ascii_upper(l)
+						direction := lef_expect(l, .Ident)
 						value, ok := reflect.enum_from_name(LefRoutingLayerDirection, direction)
-						if ok { layer.direction = value }
+						lef_ensure(l, ok, "Invalid layer DIRECTION")
+						layer.direction = value
 					case "PITCH":
 						layer.pitch[0] = lef_scan_distance(l, lef_database)
-						lef_skip_whitespace_and_comments(l)
 						// if only 1 pitch given then xy distance is same else different
-						layer.pitch[1] = lef_scan_distance(l, lef_database) if lexer_peek(l) != SEMICOLON else layer.pitch[0]
+						layer.pitch[1] = lef_scan_distance(l, lef_database) if lef_peek(l).kind != .Semicolon else layer.pitch[0]
 					case "OFFSET":
 						layer.offset[0] = lef_scan_distance(l, lef_database)
-						lef_skip_whitespace_and_comments(l)
-						layer.offset[1] = lef_scan_distance(l, lef_database) if lexer_peek(l) != SEMICOLON else layer.offset[0]
-					case "WIDTH": layer.min_width = lef_scan_distance(l, lef_database)
+						layer.offset_count = 2 if lef_peek(l).kind == .Number else 1
+						layer.offset[1] = lef_scan_distance(l, lef_database) if layer.offset_count == 2 else layer.offset[0]
+					case "WIDTH": layer.width = lef_scan_distance(l, lef_database)
+					case "MINWIDTH": layer.min_width = lef_scan_distance(l, lef_database)
+					case "HEIGHT": layer.height = lef_scan_distance(l, lef_database)
 					case "SPACING":
-						layer.spacing_rules.min_spacing = lef_scan_distance(l, lef_database)
-						lef_skip_whitespace_and_comments(l)
-						for lexer_peek(l) != SEMICOLON {
-							spacing_attribute := lexer_scan_ident_ascii_upper(l)
-							switch spacing_attribute {
-							case "RANGE":
-							case "INFLUENCE":
-							case "SAMENET":
-								layer.spacing_rules.samenet = true
-								lef_skip_whitespace_and_comments(l)
-								if lexer_peek(l) != SEMICOLON {
-									lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "PGONLY", "Unknown string after samenet statement")
-									layer.spacing_rules.pgonly = true
-								}
-							case "ENDOFLINE":
-							case "PARALLELEDGE":
-							case "NOTCHLENGTH":
-							case "ENDOFNOTCHWIDTH":
-							case: lexer_panic(l, fmt.tprint("Unknown spacing attribute", spacing_attribute, "for layer", layer_type))
-							}
-							lef_skip_whitespace_and_comments(l)
-						}
+						append(&layer.spacing_rules, lef_scan_routing_spacing(l, lef_database))
 					case "SPACINGTABLE":
-						spacing_table := &layer.spacing_table
-						spacing_table.parallel_run_length = make([dynamic]LefDistance, lef_allocator)
-						spacing_table.width = make([dynamic][dynamic]LefDistance, lef_allocator)
-						lef_skip_whitespace_and_comments(l)
-						lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "PARALLELRUNLENGTH", "Parallel run length keyword not found")
-						for lexer_peek(l) != 'W' {
-							lef_skip_whitespace_and_comments(l)
-							run_length := lef_scan_distance(l, lef_database)
-							lexer_ensure(
-								l,
-								len(spacing_table.parallel_run_length) == 0 ||
-								run_length > spacing_table.parallel_run_length[len(spacing_table.parallel_run_length) - 1],
-								"PARALLELRUNLENGTH values must be strictly increasing",
-							)
-							append(&spacing_table.parallel_run_length, run_length)
-							lef_skip_whitespace_and_comments(l)
-						}
-						width_index := 0
-						for {
-							lef_skip_whitespace_and_comments(l)
-							if lexer_peek(l) == SEMICOLON { break }
-							lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "WIDTH", "Expected WIDTH")
-							width := lef_scan_distance(l, lef_database)
-							lexer_ensure(
-								l,
-								width_index == 0 || width > spacing_table.width[width_index - 1][0],
-								"WIDTH thresholds must be strictly increasing",
-							)
-							append(&spacing_table.width, make([dynamic]LefDistance, lef_allocator))
-							append(&spacing_table.width[width_index], width)
-							for _ in 0 ..< len(spacing_table.parallel_run_length) {
-								spacing := lef_scan_distance(l, lef_database)
-								append(&spacing_table.width[width_index], spacing)
-							}
-							width_index += 1
-						}
-						lexer_ensure(l, width_index > 0, "Expected at least one WIDTH row")
-					case "AREA": layer.area = lef_scan_area(l, lef_database)
+						layer.spacing_table = lef_scan_layer_spacing_table(l, lef_database)
+					case "AREA":
+						layer.area_pm2 = lef_scan_decimal_scaled_i64(l, 1_000_000_000_000)
+						lef_ensure(l, layer.area_pm2 >= 0, "Negative layer AREA")
 					case "MINSIZE":
-						// TODO(rahul): think about how to allocate here and for other dynamic layer property types
-						layer.min_size = make([dynamic][2]LefDistance, lef_allocator)
-						for lexer_peek(l) != SEMICOLON {
-							lef_skip_whitespace_and_comments((l))
+						lef_ensure(l, lef_peek(l).kind == .Number, "Expected MINSIZE pair")
+						for lef_peek(l).kind != .Semicolon {
 							min_width := lef_scan_distance(l, lef_database)
-							lef_skip_whitespace_and_comments((l))
 							min_length := lef_scan_distance(l, lef_database)
 							append(&layer.min_size, [2]LefDistance{min_width, min_length})
-							lef_skip_whitespace_and_comments((l))
 						}
-					case "MINENCLOSEDAREA":
-
+					case "MINENCLOSEDAREA": layer.min_enclosed_area = lef_scan_area(l, lef_database)
+					case "MINIMUMCUT": append(&layer.minimum_cuts, lef_scan_layer_minimum_cut(l, lef_database))
+					case "MAXWIDTH": layer.max_width = lef_scan_distance(l, lef_database)
+					case "MINSTEP":
+						layer.min_step = lef_scan_distance(l, lef_database)
+						if lef_peek(l).kind == .Ident {
+							lef_ensure(l, lef_expect(l, .Ident) == "STEP", "Expected STEP")
+							layer.min_step_type = .STEP
+						}
+					case "MINIMUMDENSITY": layer.minimum_density = lef_scan_layer_real(l)
+					case "MAXIMUMDENSITY": layer.maximum_density = lef_scan_layer_real(l)
+					case "DENSITYCHECKSTEP": layer.density_check_step = lef_scan_distance(l, lef_database)
+					case "DENSITYCHECKWINDOW":
+						for &dim in layer.density_check_window { dim = lef_scan_distance(l, lef_database) }
 					case "THICKNESS":
-						lexer_skip_newlines_and_whitespaces(l)
 						layer.thickness = lef_scan_distance(l, lef_database)
 					case "EDGECAPACITANCE":
-						lexer_skip_newlines_and_whitespaces(l)
 						layer.edge_capacitance = lef_scan_capacitance_per_distance(l, lef_database)
 					case "CAPACITANCE":
-						lexer_skip_newlines_and_whitespaces(l)
-						lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "CPERSQDIST", "Invalid keyword after capacitance")
-						lexer_skip_newlines_and_whitespaces(l)
+						lef_ensure(l, lef_expect(l, .Ident) == "CPERSQDIST", "Invalid keyword after capacitance")
 						layer.capacitance = lef_scan_capacitance_per_area(l, lef_database)
 					case "RESISTANCE":
-						lexer_skip_newlines_and_whitespaces(l)
-						lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "RPERSQ", "Invalid keyword after resistance")
-						lexer_skip_newlines_and_whitespaces(l)
+						lef_ensure(l, lef_expect(l, .Ident) == "RPERSQ", "Invalid keyword after resistance")
 						layer.resistance = lef_scan_resistance(l, lef_database)
-					case "DCCURRENTDENSITY":
-					case "ACCURRENTDENSITY":
-					case "ANTENNAMODEL", "ANTENNADIFFSIDEAREARATIO": lef_scan_antenna_properties(l, lef_database, &new_layer, layer_property)
-					case: lexer_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
+					case "DCCURRENTDENSITY", "ACCURRENTDENSITY": lef_scan_layer_current_density(l, &new_layer, layer_property)
+					case "ANTENNAMODEL", "ANTENNADIFFSIDEAREARATIO", "ANTENNADIFFAREARATIO", "ANTENNAAREARATIO", "ANTENNACUMAREARATIO", "ANTENNACUMDIFFAREARATIO", "ANTENNASIDEAREARATIO", "ANTENNAGATEPLUSDIFF", "ANTENNASIDEAREAFACTOR": lef_scan_antenna_properties(l, &new_layer, layer_property)
+					case: lef_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
 					}
 			case LefMastersliceOverlapLayer: switch layer_property {
-					case: lexer_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
+					case: lef_panic(l, fmt.tprint("Unhandled layer property", layer_property, "for", layer_type))
 					}
-			case: lexer_panic(l, fmt.tprint("Unhandled layer type", layer_type))
+			case: lef_panic(l, fmt.tprint("Unhandled layer type", layer_type))
 			}
 		}
 		lef_consume_statement_end(l)
 	}
-	lef_consume_section_end(l, new_layer.name)
-	append(&lef_database.layers, new_layer)
+	lef_ensure(l, lef_name(l) == new_layer.name, "Layer END name does not match")
+	if r, ok := &new_layer.layer_data.(LefRoutingLayer); ok && r.min_width == 0 { r.min_width = r.width }
+	if id, exists := lef_database.layer_ids[new_layer.name]; exists && lef_database.layers[id].layer_data == nil {
+		lef_database.layers[id] = new_layer
+	} else {
+		lef_database.layer_ids[new_layer.name] = LefLayerIndex(len(lef_database.layers))
+		append(&lef_database.layers, new_layer)
+	}
 }
 
-lef_create_via :: proc(l: ^Lexer, lef_database: ^LefDatabase, lef_allocator: mem.Allocator) {
-	via: LefVia
-	for &shape in via.layer_shapes { shape = make([dynamic]LefDistance, lef_allocator) }
-	via.name = lexer_scan_ident_ascii_upper(l)
-	lef_skip_whitespace_and_comments(l)
-	ident := lexer_scan_ident_ascii_upper(l)
-	if ident == "DEFAULT" { via.default = true; lef_skip_whitespace_and_comments(l) }
-	layer_index: u8 = 0
+lef_create_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
+	via := LefVia{shapes = {first = len(lef_database.via_shapes)}}
+	via.name = lef_name(l)
+	via_property := lef_expect(l, .Ident)
+	if via_property == "DEFAULT" {
+		via.default = true
+		via_property = lef_expect(l, .Ident)
+	}
+	layer := LefLayerIndex(-1)
 	via_loop: for {
-		via_property := lexer_scan_ident_ascii_upper(l) if ident == "DEFAULT" else ident
 		via_switch: switch via_property {
-		case "LAYER":
-			lef_skip_whitespace_and_comments(l)
-			layer_name := lexer_scan_ident_ascii_upper(l)
-			find_layer: for &layer in lef_database.layers {
-				if layer.name == layer_name {
-					lexer_ensure(l, layer_index < len(via.layers), fmt.tprintf("VIA %s has more than 3 layers", via.name))
-					via.layers[layer_index] = &layer
-					layer_index += 1
-					break find_layer
-				}
-			}
-			lexer_ensure(l, via.layers[layer_index - 1] != nil, fmt.tprintf("Layer %s not found", layer_name))
-		case "RECT", "POLYGON": for lexer_peek(l) != SEMICOLON {
-					lef_skip_whitespace_and_comments(l)
-					point := lef_scan_distance(l, lef_database)
-					append(&via.layer_shapes[layer_index - 1], point)
-					lef_skip_whitespace_and_comments(l)
-				}
+		case "RESISTANCE": via.resistance = lef_scan_resistance(l, lef_database)
+		case "LAYER": layer = lef_layer_ref(l, lef_database)
+		case "RECT", "POLYGON":
+			append(&lef_database.via_shapes, lef_read_shape(l, lef_database, layer, via_property))
+			via.shapes.count += 1
 		case "LAYERS": lef_add_layers_to_via(l, lef_database, &via)
 		case "END": break via_loop
-		case: lexer_panic(l, fmt.tprintf("Unknown via property %s for via %s", via_property, via.name))
+		case: lef_panic(l, fmt.tprintf("Unknown via property %s for via %s", via_property, via.name))
 		}
 		lef_consume_statement_end(l)
+		via_property = lef_expect(l, .Ident)
 	}
 	lef_consume_section_end(l, via.name)
 	append(&lef_database.vias, via)
 }
 
-lef_add_layers_to_via :: proc(l: ^Lexer, lef_database: ^LefDatabase, via: ^LefVia) {
+lef_add_layers_to_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase, via: ^LefVia) {
 	for i in 0 ..< 3 {
-		lef_skip_whitespace_and_comments(l)
-		layer_name := lexer_scan_ident_ascii_upper(l)
-		for &layer in lef_database.layers { if layer_name == layer.name { via.layers[i] = &layer } }
+		via.layers[i] = lef_layer_ref(l, lef_database)
 	}
-	lef_consume_statement_end(l)
 }
 
-lef_create_viarule :: proc(l: ^Lexer, lef_database: ^LefDatabase, allocator: mem.Allocator) {
-	lef_skip_whitespace_and_comments(l)
-	viarule: LefViaRule
-	for &shape in viarule.layer_shapes { shape = make([dynamic]LefDistance, allocator) }
-	viarule.name = lexer_scan_ident_ascii_upper(l)
-	lef_skip_whitespace_and_comments(l)
-	lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "GENERATE", "Old via syntax found, TODO(rahul): Maybe support this case if it pops up?")
-	lef_skip_whitespace_and_comments(l)
-	layer_index := 0
-	viarule_loop: for {
-		keyword := lexer_scan_ident_ascii_upper(l)
-		switch keyword {
-		case "LAYER":
-			lef_skip_whitespace_and_comments(l)
-			layer_name := lexer_scan_ident_ascii_upper(l)
-			find_layer: for &layer in lef_database.layers {
-				if layer.name == layer_name {
-					lexer_ensure(l, layer_index < len(viarule.layers), fmt.tprintf("VIARULE %s has more than 3 layers", viarule.name))
-					viarule.layers[layer_index] = &layer
-					layer_index += 1
-					break find_layer
-				}
-			}
-			lexer_ensure(l, viarule.layers[layer_index - 1] != nil, fmt.tprintf("Layer %s not found", layer_name))
-		case "ENCLOSURE":
-			lef_skip_whitespace_and_comments(l)
-			viarule.enclosures[layer_index - 1][0] = lef_scan_distance(l, lef_database)
-			lef_skip_whitespace_and_comments(l)
-			viarule.enclosures[layer_index - 1][1] = lef_scan_distance(l, lef_database)
-		case "RECT", "POLYGON": for lexer_peek(l) != SEMICOLON {
-					lef_skip_whitespace_and_comments(l)
-					point := lef_scan_distance(l, lef_database)
-					append(&viarule.layer_shapes[layer_index - 1], point)
-					lef_skip_whitespace_and_comments(l)
-				}
-		case "SPACING":
-			lef_skip_whitespace_and_comments(l)
-			viarule.spacing[layer_index - 1][0] = lef_scan_distance(l, lef_database)
-			lef_skip_whitespace_and_comments(l)
-			lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "BY", "By keyword not found")
-			viarule.spacing[layer_index - 1][1] = lef_scan_distance(l, lef_database)
-		case "END": break viarule_loop
-		}
+// LEF 6.0, Via Rule Generate: two enclosure layers, then the cut rectangle and pitch.
+lef_create_viarule :: proc(l: ^LefCursor, db: ^LefDatabase) {
+	rule := LefViaRule{name = lef_name(l), generate = true}
+	lef_ensure(l, lef_expect(l, .Ident) == "GENERATE", "Expected VIARULE GENERATE")
+	keyword := lef_expect(l, .Ident)
+	if keyword == "DEFAULT" { rule.default = true; keyword = lef_expect(l, .Ident) }
+	for i in 0..<3 {
+		lef_ensure(l, keyword == "LAYER", "Expected VIARULE layer")
+		rule.layers[i] = lef_layer_ref(l, db)
 		lef_consume_statement_end(l)
+		keyword = lef_expect(l, .Ident)
+		if i == 2 { break }
+		lef_ensure(l, keyword == "ENCLOSURE", "Expected ENCLOSURE")
+		for &d in rule.enclosures[i] { d = lef_scan_distance(l, db) }
+		lef_consume_statement_end(l)
+		keyword = lef_expect(l, .Ident)
+		rule.width_pm[i] = {0, max(i64)}
+		if keyword == "WIDTH" {
+			rule.width_pm[i][0] = lef_scan_decimal_scaled_i64(l, LEF_PM_PER_MICRON)
+			lef_ensure(l, lef_expect(l, .Ident) == "TO", "Expected WIDTH min TO max")
+			rule.width_pm[i][1] = lef_scan_decimal_scaled_i64(l, LEF_PM_PER_MICRON)
+			lef_ensure(l, rule.width_pm[i][1] >= rule.width_pm[i][0], "Reversed WIDTH range")
+			lef_consume_statement_end(l)
+			keyword = lef_expect(l, .Ident)
+		}
 	}
-	lef_consume_section_end(l, viarule.name)
-	append(&lef_database.via_rules, viarule)
+	lef_ensure(l, keyword == "RECT", "Expected VIARULE cut rectangle")
+	for &d in rule.cut_rect { d = lef_scan_distance(l, db) }
+	lef_consume_statement_end(l)
+	lef_ensure(l, lef_expect(l, .Ident) == "SPACING", "Expected VIARULE SPACING")
+	rule.spacing[0] = lef_scan_distance(l, db)
+	lef_ensure(l, lef_expect(l, .Ident) == "BY", "Expected BY")
+	rule.spacing[1] = lef_scan_distance(l, db)
+	lef_consume_statement_end(l)
+	keyword = lef_expect(l, .Ident)
+	if keyword == "RESISTANCE" {
+		rule.resistance = lef_scan_resistance(l, db)
+		lef_consume_statement_end(l)
+		keyword = lef_expect(l, .Ident)
+	}
+	lef_ensure(l, keyword == "END", "Expected END viaRuleName")
+	lef_consume_section_end(l, rule.name)
+	append(&db.via_rules, rule)
+}
+
+lef_read_ndr :: proc(l: ^LefCursor, db: ^LefDatabase, a: mem.Allocator) {
+	context.allocator = a
+	r := LefNonDefaultRule{name = lef_name(l)}
+	for {
+		switch lef_expect(l, .Ident) {
+		case "LAYER":
+			id := lef_layer_ref(l, db)
+			lef_ensure(l, lef_expect(l, .Ident) == "WIDTH", "Expected NDR layer WIDTH")
+			append(&r.layers, {id, lef_scan_distance(l, db)})
+			lef_consume_statement_end(l)
+			lef_ensure(l, lef_expect(l, .Ident) == "END", "Expected END layerName")
+			lef_consume_section_end(l, db.layers[id].name)
+		case "USEVIARULE": append(&r.use_via_rules, lef_name(l)); lef_consume_statement_end(l)
+		case "END": lef_consume_section_end(l, r.name); append(&db.non_default_rules, r); return
+		case: lef_panic(l, "Unsupported NONDEFAULTRULE clause")
+		}
+	}
 }
 
 /* End LEF data structure creation */
 
 /* LEF helper procs */
-lef_consume_statement_end :: #force_inline proc(l: ^Lexer) {
-	lef_skip_whitespace_and_comments(l)
-	lexer_consume(l, SEMICOLON)
-	lef_skip_whitespace_and_comments(l)
+lef_consume_statement_end :: #force_inline proc(l: ^LefCursor) {
+	lef_expect(l, .Semicolon)
 }
 
-lef_consume_section_end :: #force_inline proc(l: ^Lexer, statement: string) {
-	lef_skip_whitespace_and_comments(l)
-	lexer_ensure(l = l, condition = lexer_scan_ident_ascii_upper(l) == statement, err_msg = "Incorrect keyword after section end")
-	lef_skip_whitespace_and_comments(l)
+lef_consume_section_end :: #force_inline proc(l: ^LefCursor, statement: string) {
+	lef_ensure(l, lef_name(l) == statement, "Incorrect name after END")
 }
 
-/* TODO(rahul): scan_lef_decimal_scaled_i64 is LLM generated, review and fix if needed */
-lef_scan_decimal_scaled_i64 :: #force_inline proc(l: ^Lexer, scale: i64) -> i64 {
-	lef_skip_whitespace_and_comments(l)
-	negative := lexer_peek(l) == '-'
-	if negative { lexer_advance(l) }
-	value: i128
-	digit_count := 0
-	for '0' <= lexer_peek(l) && lexer_peek(l) <= '9' {
-		value = value * 10 + i128(lexer_peek(l) - '0'); digit_count += 1; lexer_advance(l)
-	}
-	fraction_digits := 0
-	if lexer_peek(l) == '.' {
-		lexer_advance(l)
-		for '0' <= lexer_peek(l) && lexer_peek(l) <= '9' {
-			value = value * 10 + i128(lexer_peek(l) - '0'); digit_count += 1; fraction_digits += 1; lexer_advance(l)
+lef_read_properties :: proc(l: ^LefCursor, db: ^LefDatabase, owner: LefPropertyDefinitionObjectType, dest: ^[dynamic]LefProperty) {
+	for {
+		name := lef_name(l)
+		index := -1
+		for &def, i in db.property_definitions {
+			if def.object_type == owner && def.property_name == name { index = i; break }
 		}
+		if index < 0 { lef_panic(l, fmt.tprint("Undefined property", name)) }
+		p := LefProperty{definition = index}
+		switch _ in db.property_definitions[index].property_type {
+		case int: p.value = int(lef_scan_decimal_scaled_i64(l, 1))
+		case f64: p.value = lef_scan_layer_real(l)
+		case string:
+			kind := lef_peek(l).kind
+			lef_ensure(l, kind == .Quoted || kind == .Ident, "Expected string property value")
+			p.value = lef_expect(l, kind, keyword = false)
+		}
+		append(dest, p)
+		if lef_peek(l).kind == .Semicolon { break }
 	}
-	lexer_ensure(l, digit_count > 0, "Expected decimal number")
-	exponent := 0
-	if lexer_peek(l) == 'e' || lexer_peek(l) == 'E' {
-		lexer_advance(l); exponent_negative := false
-		if lexer_peek(l) == '-' || lexer_peek(l) == '+' { exponent_negative = lexer_peek(l) == '-'; lexer_advance(l) }
-		lexer_ensure(l, '0' <= lexer_peek(l) && lexer_peek(l) <= '9', "Expected decimal exponent")
-		for '0' <= lexer_peek(l) && lexer_peek(l) <= '9' { exponent = exponent * 10 + int(lexer_peek(l) - '0'); lexer_advance(l) }
+}
+
+// The scanner validates the decimal spelling; convert its borrowed digits without a float round-trip.
+lef_scan_decimal_scaled_i64 :: proc(l: ^LefCursor, scale: i64) -> i64 {
+	s := lef_expect(l, .Number)
+	negative := s[0] == '-'
+	i := 1 if negative || s[0] == '+' else 0
+	value: i128
+	fraction_start := -1
+	for ; i < len(s) && s[i] != 'e' && s[i] != 'E'; i += 1 {
+		if s[i] == '.' { fraction_start = i + 1; continue }
+		digit := i128(s[i] - '0')
+		lef_ensure(l, value <= (max(i128) - digit) / 10, "Decimal mantissa too large")
+		value = value * 10 + digit
+	}
+	if value == 0 { return 0 }
+	fraction_digits := i - fraction_start if fraction_start >= 0 else 0
+	exponent: i128
+	if i < len(s) {
+		i += 1
+		exponent_negative := s[i] == '-'
+		if exponent_negative || s[i] == '+' { i += 1 }
+		for ; i < len(s); i += 1 {
+			lef_ensure(l, exponent <= i128(max(int)), "Decimal exponent too large")
+			exponent = exponent * 10 + i128(s[i] - '0')
+		}
 		if exponent_negative { exponent = -exponent }
 	}
-	result, power := value * i128(scale), fraction_digits - exponent
-	if power < 0 { for _ in 0 ..< -power { result *= 10 } } else {
-		divisor: i128 = 1; for _ in 0 ..< power { divisor *= 10 }
-		lexer_ensure(l, result % divisor == 0, "Decimal is not exactly representable at this scale"); result /= divisor
+	lef_ensure(l, scale > 0 && value <= max(i128) / i128(scale), "Scaled decimal too large")
+	result := value * i128(scale)
+	power := exponent - i128(fraction_digits)
+	for ; power < 0; power += 1 {
+		lef_ensure(l, result % 10 == 0, "Decimal is not exactly representable at this scale")
+		result /= 10
+	}
+	for ; power > 0; power -= 1 {
+		lef_ensure(l, result <= i128(max(i64)), "Scaled decimal exceeds i64 range")
+		result *= 10
 	}
 	if negative { result = -result }
-	lexer_ensure(l, i128(min(i64)) <= result && result <= i128(max(i64)), "Scaled decimal exceeds i64 range")
+	lef_ensure(l, i128(min(i64)) <= result && result <= i128(max(i64)), "Scaled decimal exceeds i64 range")
 	return i64(result)
 }
 
-lef_dbu_per_micron :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> i64 {
+lef_dbu_per_micron :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> i64 {
 	dbu := i64(db.units[.DATABASE])
-	lexer_ensure(l, dbu > 0, "DATABASE MICRONS must be known before parsing LEF distances")
+	lef_ensure(l, dbu > 0, "DATABASE MICRONS must be known before parsing LEF distances")
 	return dbu
 }
 
-lef_scan_distance :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefDistance {return LefDistance(
+lef_scan_distance :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefDistance {return LefDistance(
 		lef_scan_decimal_scaled_i64(l, lef_dbu_per_micron(l, db)),
 	)}
 
-lef_scan_area :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefArea {
+lef_scan_area :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefArea {
 	dbu := lef_dbu_per_micron(l, db)
 	area := lef_scan_decimal_scaled_i64(l, dbu * dbu)
-	lexer_ensure(l, area >= 0, "LEF area cannot be negative")
+	lef_ensure(l, area >= 0, "LEF area cannot be negative")
 	return LefArea(area)
 }
 
 // TODO(rahul): Normalise scaling factor unit (can override capacitance)
-lef_scan_capacitance_value :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefCapacitance {
+lef_scan_capacitance_value :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefCapacitance {
 	return LefCapacitance(lef_scan_decimal_scaled_i64(l, YOCTOFARADS_PER_PICOFARAD))
 }
 
-lef_scan_capacitance_per_distance :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefCapacitancePerDistance {
+lef_scan_capacitance_per_distance :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefCapacitancePerDistance {
 	return LefCapacitancePerDistance(lef_scan_decimal_scaled_i64(l, YOCTOFARADS_PER_PICOFARAD))
 }
 
-lef_scan_capacitance_per_area :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefCapacitancePerArea {
+lef_scan_capacitance_per_area :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefCapacitancePerArea {
 	return LefCapacitancePerArea(lef_scan_decimal_scaled_i64(l, YOCTOFARADS_PER_PICOFARAD))
 }
 
 // TODO(rahul): Normalise (same resistance scaling cant override)
-lef_scan_resistance :: #force_inline proc(l: ^Lexer, db: ^LefDatabase) -> LefResistance {
+lef_scan_resistance :: #force_inline proc(l: ^LefCursor, db: ^LefDatabase) -> LefResistance {
 	LEF_RESISTANCE_DBU_PER_OHM: i64 : 10000 // Cannot be overriden
 	return LefResistance(lef_scan_decimal_scaled_i64(l, LEF_RESISTANCE_DBU_PER_OHM))
 }
 
-// Scan all props related to process antenna violations
-lef_scan_antenna_properties :: proc(l: ^Lexer, db: ^LefDatabase, layer: ^LefLayer, keyword: string) {
-	lexer_skip_newlines_and_whitespaces(l)
-	switch keyword {
-	case "ANTENNAMODEL": switch &layer in layer.layer_data {
-			case LefRoutingLayer:
-				lexer_skip_newlines_and_whitespaces(l)
-				antenna_model := lexer_scan_ident_ascii_upper(l)
-				antenna_model_enum, ok := reflect.enum_from_name(LefAntennaModel, antenna_model)
-				lexer_ensure(l, ok, fmt.tprint("Invalid antenna model found", antenna_model))
-				layer.antenna_model = antenna_model_enum
-			case LefCutLayer, LefImplantLayer, LefMastersliceOverlapLayer: lexer_panic(l, "TODO(rahul):Does this layer type support antenna model?")
-			}
+lef_scan_layer_real :: proc(l: ^LefCursor) -> f64 {
+	value, ok := strconv.parse_f64(lef_expect(l, .Number))
+	lef_ensure(l, ok, "Invalid layer rule value")
+	return value
+}
 
-	case "ANTENNADIFFAREA":
-	case "ANTENNAGATEAREA":
+lef_read_oxide :: proc(l: ^LefCursor) -> LefAntennaModel {
+	model, ok := reflect.enum_from_name(LefAntennaModel, lef_expect(l, .Ident))
+	lef_ensure(l, ok, "Invalid antenna model")
+	return model
+}
 
-	case "ANTENNAAREAFACTOR":
-	case "ANTENNASIDEAREAFACTOR":
-
-	case "ANTENNAAREARATIO":
-	case "ANTENNASIDEAREARATIO":
-	case "ANTENNADIFFSIDEAREARATIO":
-	// skip_newlines_and_whitespaces(l)
-	// lexer_ensure(l, scan_ident_ascii_upper(l) == "PWL", "TODO(rahul): handle all cases")
-	// skip_newlines_and_whitespaces(l)
-	case "ANTENNADIFFAREARATIO":
-		lexer_ensure(l, lexer_scan_ident_ascii_upper(l) == "PWL", "PWL not found")
-		lexer_skip_newlines_and_whitespaces(l)
-		lexer_consume(l, LPAREN)
-		for lexer_peek(l) != RPAREN {
-			lexer_skip_newlines_and_whitespaces(l)
-			lexer_consume(l, LPAREN)
-			lexer_skip_newlines_and_whitespaces(l)
-			this := lef_scan_decimal_scaled_i64(l, 100)
-			lexer_skip_newlines_and_whitespaces(l)
-			that := lef_scan_decimal_scaled_i64(l, 100)
-			lexer_skip_newlines_and_whitespaces(l)
-			lexer_consume(l, RPAREN)
-			lexer_skip_newlines_and_whitespaces(l)
-			// TODO(rahul): append
-		}
-		lexer_consume(l, RPAREN)
-	case "ANTENNACUMAREARATIO":
-	case "ANTENNACUMSIDEAREARATIO":
-	case "ANTENNACUMDIFFAREARATIO":
-	case "ANTENNACUMDIFFSIDEAREARATIO":
-
-	case: lexer_panic(l, fmt.tprint("Unknown keyword", keyword))
+lef_scan_antenna_properties :: proc(l: ^LefCursor, layer: ^LefLayer, keyword: string) {
+	if keyword == "ANTENNAMODEL" {
+		layer.antenna_model = lef_read_oxide(l)
+		return
 	}
+	rule := LefLayerAntennaRule{model = layer.antenna_model}
+	rule.kind, _ = reflect.enum_from_name(type_of(rule.kind), keyword)
+	if lef_peek(l).kind == .Number {
+		rule.ratio = lef_scan_layer_real(l)
+	} else {
+		lef_ensure(l, keyword == "ANTENNADIFFAREARATIO" || keyword == "ANTENNADIFFSIDEAREARATIO" || keyword == "ANTENNACUMDIFFAREARATIO", "Expected scalar antenna value")
+		lef_ensure(l, lef_expect(l, .Ident) == "PWL", "Expected antenna ratio or PWL")
+		points: [dynamic][2]f64
+		lef_expect(l, .LParen)
+		for lef_peek(l).kind == .LParen {
+			lef_expect(l, .LParen)
+			area := lef_scan_layer_real(l)
+			ratio := lef_scan_layer_real(l)
+			lef_expect(l, .RParen)
+			lef_ensure(l, len(points) == 0 || area > points[len(points)-1][0], "PWL diffusion areas must increase")
+			append(&points, [2]f64{area, ratio})
+		}
+		lef_expect(l, .RParen)
+		lef_ensure(l, len(points) >= 2, "PWL requires at least two points")
+		rule.ratio = points
+	}
+	append(&layer.antenna_rules, rule)
+}
+
+lef_scan_layer_current_density :: proc(l: ^LefCursor, layer: ^LefLayer, keyword: string) {
+	rule: LefCurrentDensityRule
+	switch lef_expect(l, .Ident) {
+	case "AVERAGE": rule.kind = .DC_AVERAGE if keyword == "DCCURRENTDENSITY" else .AC_AVERAGE
+	case "RMS": rule.kind = .AC_RMS
+	case "PEAK": rule.kind = .AC_PEAK
+	case: lef_panic(l, "Invalid current density type")
+	}
+	lef_ensure(l, keyword != "DCCURRENTDENSITY" || rule.kind == .DC_AVERAGE, "DC current density requires AVERAGE")
+	rule.value = lef_scan_layer_real(l)
+	append(&layer.current_density, rule)
+}
+
+lef_scan_routing_spacing :: proc(l: ^LefCursor, db: ^LefDatabase) -> (rule: LefRoutingLayerSpacingRule) {
+	rule.min_spacing = lef_scan_distance(l, db)
+	if lef_peek(l).kind != .Ident { return }
+	switch lef_expect(l, .Ident) {
+	case "RANGE":
+		rule.kind = .Range
+		for &width in rule.width_range { width = lef_scan_distance(l, db) }
+		lef_ensure(l, rule.width_range[0] <= rule.width_range[1], "Reversed spacing RANGE")
+	case "SAMENET":
+		rule.kind = .SameNet
+		if lef_peek(l).kind == .Ident {
+			lef_ensure(l, lef_expect(l, .Ident) == "PGONLY", "Expected PGONLY")
+			rule.kind = .SameNetPGOnly
+		}
+	case: lef_panic(l, "Unknown SPACING qualifier")
+	}
+	return
+}
+
+lef_scan_layer_spacing_table :: proc(l: ^LefCursor, db: ^LefDatabase) -> (table: LefSpacingTable) {
+	// Rule thresholds, unlike wire geometry, may lie between DBUs (e.g. ASAP7 M8).
+	lef_ensure(l, lef_expect(l, .Ident) == "PARALLELRUNLENGTH", "Expected PARALLELRUNLENGTH")
+	for lef_peek(l).kind == .Number {
+		run := lef_scan_decimal_scaled_i64(l, LEF_PM_PER_MICRON)
+		n := len(table.parallel_run_length_pm)
+		lef_ensure(l, n == 0 || run > table.parallel_run_length_pm[n-1], "Run lengths must increase")
+		append(&table.parallel_run_length_pm, run)
+	}
+	lef_ensure(l, len(table.parallel_run_length_pm) > 0, "Missing parallel run lengths")
+	for lef_peek(l).kind == .Ident {
+		lef_ensure(l, lef_expect(l, .Ident) == "WIDTH", "Expected WIDTH row")
+		width := lef_scan_decimal_scaled_i64(l, LEF_PM_PER_MICRON)
+		n := len(table.rows)
+		lef_ensure(l, n == 0 || width > table.rows[n-1].width_pm, "WIDTH thresholds must increase")
+		row := LefSpacingTableRow{width, make([]LefDistance, len(table.parallel_run_length_pm))}
+		for &spacing in row.spacings { spacing = lef_scan_distance(l, db) }
+		append(&table.rows, row)
+	}
+	lef_ensure(l, len(table.rows) > 0, "Expected at least one WIDTH row")
+	return
+}
+
+lef_scan_layer_minimum_cut :: proc(l: ^LefCursor, db: ^LefDatabase) -> (rule: LefMinimumCutRule) {
+	count, ok := strconv.parse_int(lef_expect(l, .Number))
+	lef_ensure(l, ok && count > 0, "Invalid MINIMUMCUT count")
+	rule.count = count
+	lef_ensure(l, lef_expect(l, .Ident) == "WIDTH", "Expected MINIMUMCUT WIDTH")
+	rule.width = lef_scan_distance(l, db)
+	if lef_peek(l).kind != .Ident { return }
+	qualifier := lef_expect(l, .Ident)
+	if qualifier == "WITHIN" {
+		rule.within = lef_scan_distance(l, db)
+		if lef_peek(l).kind != .Ident { return }
+		qualifier = lef_expect(l, .Ident)
+	}
+	switch qualifier {
+	case "FROMABOVE": rule.side = .FROMABOVE
+	case "FROMBELOW": rule.side = .FROMBELOW
+	case: lef_panic(l, "Invalid MINIMUMCUT qualifier")
+	}
+	return
 }
 
 // lef_scan_time

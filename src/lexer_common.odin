@@ -130,3 +130,24 @@ lexer_skip_newlines_and_whitespaces :: #force_inline proc(l: ^Lexer) {
 		lexer_advance(l)
 	}
 }
+
+// SV and Liberty use C-style comments. Leave a bare slash for the grammar.
+lexer_skip_c_trivia :: proc(l: ^Lexer) {
+	for {
+		lexer_skip_newlines_and_whitespaces(l)
+		if lexer_peek(l) != SLASH { return }
+		switch lexer_peek(l, 1) {
+		case SLASH:
+			lexer_advance(l, 2)
+			for l.idx < len(l.src) && lexer_peek(l) != NEWLINE && lexer_peek(l) != NEWLINE_CARRIAGE_RETURN { lexer_advance(l) }
+		case ASTERISK:
+			lexer_advance(l, 2)
+			for lexer_peek(l) != ASTERISK || lexer_peek(l, 1) != SLASH {
+				lexer_ensure(l, l.idx < len(l.src), "Unterminated block comment")
+				lexer_advance(l)
+			}
+			lexer_advance(l, 2)
+		case: return
+		}
+	}
+}

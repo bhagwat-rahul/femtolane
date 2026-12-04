@@ -37,36 +37,42 @@ system_verilog_lexer :: proc(filepath: string, allocator: mem.Allocator) {
 		newlines = 0,
 	}
 
-	// TODO(rahul): init sv ident tables to handle backticks and comment symbols appropriately
-	for l.idx < len(l.src) {
-		byte := l.src[l.idx]
-		// TODO(rahul): ensure that slash is comment not div, handle $ in ident tables etc. this byte switch needs bugfixes and is only for quick prototyping atm
-		switch byte {
-		case WHITESPACE, NEWLINE, NEWLINE_CARRIAGE_RETURN, WHITESPACE_TAB: lexer_skip_newlines_and_whitespaces(&l)
-		case BACKTICK: sv_scan_compiler_directive(&l)
-		case SLASH: sv_handle_comments(&l)
-		case: sv_lexer_handle_ident(&l)
+	for {
+		token := sv_next_token(&l)
+		text := string(l.src[token.start:token.end])
+		switch token.kind {
+		case .EOF: return
+		case .Directive: sv_handle_compiler_directive(&l, text[1:])
+		case .Ident: sv_lexer_handle_ident(&l, text)
+		case .Escaped_Ident, .Symbol: lexer_panic(&l, fmt.tprint("Unhandled SV token", text))
 		}
 	}
-
 }
 
-// handle single and multiline comments / some of these may be attributions so don't just skip
-// TODO(rahul): attributions show source -> final form mapping, handle correctly
-sv_handle_comments :: #force_inline proc(l: ^Lexer) {
-	lexer_skip_newlines_and_whitespaces(l)
-	single_line_comment: if lexer_peek(l) == SLASH && lexer_peek(l, 1) == SLASH {
-		for { if lexer_peek(l) == NEWLINE { break } else { lexer_advance(l) } }
+SVTokenKind :: enum { EOF, Directive, Ident, Escaped_Ident, Symbol }
+SVToken :: struct { kind: SVTokenKind, start, end: int }
+
+sv_next_token :: proc(l: ^Lexer) -> SVToken {
+	lexer_skip_c_trivia(l)
+	start := l.idx
+	if start == len(l.src) { return {.EOF, start, start} }
+	c := lexer_peek(l)
+	kind: SVTokenKind
+	if c == BACKTICK {
+		kind = .Directive
+		lexer_advance(l)
+		lexer_scan_ident(l)
+	} else if lexer_is_ident_start(c) || c == ESCAPE_SYMBOL {
+		kind = .Escaped_Ident if c == ESCAPE_SYMBOL else .Ident
+		lexer_scan_ident(l)
+	} else {
+		kind = .Symbol
+		lexer_advance(l)
 	}
-	multi_line_comment: if lexer_peek(l) == SLASH && lexer_peek(l, 1) == ASTERISK {
-		for { if lexer_peek(l) == ASTERISK && lexer_peek(l, 1) == SLASH { lexer_advance(l, 2); break } else { lexer_advance(l) } }
-	}
-	lexer_skip_newlines_and_whitespaces(l)
+	return {kind, start, l.idx}
 }
 
-sv_scan_compiler_directive :: proc(l: ^Lexer) {
-	lexer_consume(l, BACKTICK)
-	directive := lexer_scan_ident(l)
+sv_handle_compiler_directive :: proc(l: ^Lexer, directive: string) {
 	switch directive {
 	case "__FILE__": // expand to filename
 	case "__LINE__": // expand to line in file
@@ -85,8 +91,7 @@ sv_scan_compiler_directive :: proc(l: ^Lexer) {
 	}
 }
 
-sv_lexer_handle_ident :: proc(l: ^Lexer) {
-	ident := lexer_scan_ident(l)
+sv_lexer_handle_ident :: proc(l: ^Lexer, ident: string) {
 	switch ident {
 	case "module":
 	case "endmodule":

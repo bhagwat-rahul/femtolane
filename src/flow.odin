@@ -30,6 +30,10 @@ run_flow :: proc(directory_paths: []string, top_name: string) -> (gds_filepath: 
 	}
 
 	for file in all_filepaths {
+		if liberty_is_gzip_path(file) {
+			append(&lib_filepaths, file)
+			continue
+		}
 		extension := slashpath.ext(file)
 		switch extension {
 		case ".TLEF", ".tlef": append(&tlef_filepaths, file)
