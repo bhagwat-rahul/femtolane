@@ -1,5 +1,4 @@
-// Metadata import, following the Liberty Reference Manual (2020.09): library,
-// cell, pg_pin, pin, bus, and bundle. Timing and power tables are not retained.
+// Liberty Reference Manual R-2020.09: library/cell metadata and scalar-pin NLDM.
 
 package main
 
@@ -49,6 +48,7 @@ TRIP_POINT_DEFAULT :: TripPoint(50.0)
 /* End Trip Point Type */
 
 LibertyLibrary :: struct {
+	nldm: LibertyTimingDB,
 	name:                          string,
 	type:                          LibraryType,
 	pvt_corner:                    LibertyPVTCorner,
@@ -242,6 +242,10 @@ LibertyPin :: struct {
 	direction: string,
 	function:  string,
 	pg_type:   string,
+	arcs: LibertySpan, // incoming characterized arcs, in nldm.arcs
+	logic: LibertySpan, // compiled scalar-pin function, when resolvable
+	capacitance_ff: f64,
+	has_capacitance: bool,
 }
 
 LibertyTokenKind :: enum { EOF, Ident, Atom, Quoted, Colon, Semicolon, Comma, LParen, RParen, LBrace, RBrace }
@@ -353,7 +357,7 @@ liberty_statement :: proc(l: ^Lexer) -> (s: LibertyStatement, more: bool) {
 	return s, true
 }
 
-// Unprojected groups (e.g. timing, internal_power, test_cell) never allocate.
+// Unprojected groups (e.g. internal_power, test_cell) never allocate.
 // Their braces still nest; the lexer hides delimiters inside strings and comments.
 liberty_skip_body :: proc(l: ^Lexer) {
 	depth := 1
@@ -366,26 +370,33 @@ liberty_skip_body :: proc(l: ^Lexer) {
 	}
 }
 
-liberty_pin_body :: proc(l: ^Lexer, p: ^LibertyPin, group: ^LibertyPinGroup, a: mem.Allocator) {
+liberty_pin_body :: proc(l: ^Lexer, p: ^LibertyPin, group: ^LibertyPinGroup, a: mem.Allocator, timing: ^LibertyTimingImport = nil) {
+	if timing != nil { p.arcs.first = len(timing.pending) }
 	for {
 		s, ok := liberty_statement(l); if !ok { break }
 		if s.group {
-			if group != nil && s.name == "pin" { liberty_read_pins(l, s.value, &group.members, a) } else { liberty_skip_body(l) }
+			if group != nil && s.name == "pin" { liberty_read_pins(l, s.value, &group.members, a) } else if timing != nil && s.name == "timing" {
+				if arc, characterized := liberty_read_timing(l, timing); characterized {
+					append(&timing.pending, arc)
+					p.arcs.count += 1
+				}
+			} else { liberty_skip_body(l) }
 			continue
 		}
 		switch s.name {
 		case "direction": p.direction = strings.clone(s.value, a)
 		case "function": p.function = strings.clone(s.value, a)
 		case "pg_type": p.pg_type = strings.clone(s.value, a)
+		case "capacitance": if timing != nil { p.capacitance_ff = liberty_number(l, s.value); p.has_capacitance = true }
 		case "bus_type": if group != nil && group.kind == .Bus { group.bus_type = strings.clone(s.value, a) }
 		case "members": if group != nil && group.kind == .Bundle { group.bundle_members = strings.clone(s.value, a) }
 		}
 	}
 }
 
-liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a: mem.Allocator) {
+liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a: mem.Allocator, timing: ^LibertyTimingImport = nil) {
 	p: LibertyPin
-	liberty_pin_body(l, &p, nil, a)
+	liberty_pin_body(l, &p, nil, a, timing)
 	// Split at comma tokens, not at punctuation in a bus selector or a quoted name.
 	names := Lexer{src = transmute([]byte)args, filepath = l.filepath}
 	for {
@@ -399,7 +410,7 @@ liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a
 	}
 }
 
-liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator) -> LibertyCell {
+liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator, timing: ^LibertyTimingImport) -> LibertyCell {
 	c := LibertyCell{name = strings.clone(liberty_unquote(name), a)}
 	c.pins.allocator = a
 	c.pin_groups.allocator = a
@@ -407,7 +418,7 @@ liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator) -> LibertyC
 		s, ok := liberty_statement(l); if !ok { break }
 		if !s.group { if s.name == "area" { c.area = liberty_number(l, s.value) }; continue }
 		switch s.name {
-		case "pin", "pg_pin": liberty_read_pins(l, s.value, &c.pins, a)
+		case "pin", "pg_pin": liberty_read_pins(l, s.value, &c.pins, a, timing)
 		case "bus", "bundle":
 			lexer_ensure(l, s.arg_count == 1, "Expected one bus or bundle name")
 			b: LibertyPinGroup
@@ -419,6 +430,7 @@ liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator) -> LibertyC
 		case: liberty_skip_body(l)
 		}
 	}
+	liberty_bind_arcs(timing, &c)
 	return c
 }
 
@@ -480,19 +492,40 @@ liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, alloca
 		pvt_corner = {process_corner = LibertyProcessCorner(process_corner_string), source_lib_filepath = source_lib_filepath},
 	}
 
+	context.allocator = allocator
+	timing := LibertyTimingImport{db = &library.nldm, templates = make(map[string]LibertyTemplate, runtime.heap_allocator()), axes = make(map[LibertyAxisKey]int, runtime.heap_allocator())}
+	timing.pending.allocator = runtime.heap_allocator()
+	timing.samples.allocator = runtime.heap_allocator()
+	defer delete(timing.samples)
+	defer delete(timing.templates)
+	defer delete(timing.axes)
+	defer delete(timing.pending)
 	for {
 		s, ok := liberty_statement(&l); if !ok { break }
 		if s.group {
 			if s.name == "cell" {
 				lexer_ensure(&l, s.arg_count == 1, "Expected one Liberty cell name")
-				append(&library.cells, liberty_read_cell(&l, s.value, allocator))
-			} else { liberty_skip_body(&l) }
+				append(&library.cells, liberty_read_cell(&l, s.value, allocator, &timing))
+			} else if s.name == "lu_table_template" { timing.templates[liberty_unquote(s.value)] = liberty_read_template(&l) } else { liberty_skip_body(&l) }
 			continue
 		}
 		switch s.name {
 		case "nom_process": library.nom_process = liberty_number(&l, s.value)
 		case "nom_temperature": library.nom_temperature = liberty_number(&l, s.value)
 		case "nom_voltage": library.nom_voltage = liberty_number(&l, s.value)
+		case "capacitive_load_unit":
+			scale, comma, unit := strings.partition(s.value, ",")
+			lexer_ensure(&l, comma != "", "Expected capacitance scale and unit")
+			library.nldm.ff_per_cap_unit = liberty_number(&l, strings.trim_space(scale))
+			args := Lexer{src = transmute([]byte)unit, filepath = l.filepath}
+			tok := liberty_next_token(&args) // Some IO libraries continue the argument on the next line.
+			unit = liberty_unquote(unit[tok.start:tok.end])
+			switch {
+			case strings.equal_fold(unit, "pf"): library.nldm.ff_per_cap_unit *= 1000
+			case strings.equal_fold(unit, "ff"):
+			case: lexer_panic(&l, "Expected ff or pf")
+			}
+			lexer_ensure(&l, library.nldm.ff_per_cap_unit > 0, "Expected positive capacitance scale")
 		case "time_unit":
 			switch s.value {
 			case "1ps": library.time_unit = .PS_1
@@ -514,6 +547,7 @@ liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, alloca
 	mv_per_unit := [VoltageUnit]f64{.MV_1 = 1, .MV_10 = 10, .MV_100 = 100, .V_1 = 1000}
 	library.pvt_corner.voltage_millivolts = u32(library.nom_voltage * mv_per_unit[library.voltage_unit] + 0.5)
 	library.pvt_corner.temperature_celsius = i16(library.nom_temperature)
+	liberty_normalize_timing(&library, timing.samples[:])
 	// The API returns the first library, but don't silently accept a truncated second one.
 	for {
 		liberty_skip_trivia(&l)
@@ -524,4 +558,367 @@ liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, alloca
 		if s.group { liberty_skip_body(&l) }
 	}
 	return library
+}
+
+// One database per library/PVT. Pin IDs are local to a cell. Zero table/axis IDs
+// mean absent; valid IDs are one-based. No source slices survive import.
+LibertySpan :: struct { first, count: int }
+LibertyEdge :: enum u8 { Rise, Fall }
+LibertySense :: enum u8 { Unspecified, positive_unate, negative_unate, non_unate }
+LibertyArcType :: enum u8 { combinational, combinational_rise, combinational_fall, rising_edge, falling_edge, preset, clear, Other }
+LibertyArc :: struct {
+	from_pin, to_pin: int,
+	kind: LibertyArcType,
+	sense: LibertySense,
+	default_timing, mode_dependent: bool,
+	condition: string,
+	guard: LibertySpan,
+	delay, slew: [LibertyEdge]int,
+}
+LibertyAxisKind :: enum u8 { Slew, Load }
+LibertyAxis :: struct { kind: LibertyAxisKind, points: LibertySpan }
+LibertyTable :: struct { axes: [2]int, values: LibertySpan }
+LibertyTimingDB :: struct {
+	arcs: [dynamic]LibertyArc,
+	tables: [dynamic]LibertyTable,
+	axes: [dynamic]LibertyAxis,
+	points: [dynamic]f64,
+	samples: []f64, // Final size, with no unused capacity or obsolete arena buffers.
+	program: [dynamic]i32, // postfix pin indices and negative Boolean opcodes
+	ff_per_cap_unit: f64, // zero if unspecified (no Liberty default)
+	unbound_arcs: int, // e.g. related_bus_pins, outside the scalar-pin projection
+}
+
+// Import-only names/raw index lists borrow the file. Templates must be defined
+// before use (R-2020.09, cell_rise/cell_fall); pin references bind at END cell.
+LibertyTemplate :: struct { variables, indices: [3]string }
+LibertyAxisKey :: struct { kind: LibertyAxisKind, text: string }
+LibertyPendingArc :: struct { using arc: LibertyArc, sources: string }
+LibertyTimingImport :: struct {
+	db: ^LibertyTimingDB,
+	templates: map[string]LibertyTemplate,
+	axes: map[LibertyAxisKey]int,
+	pending: [dynamic]LibertyPendingArc,
+	samples: [dynamic]f64,
+}
+
+liberty_read_template :: proc(l: ^Lexer) -> (t: LibertyTemplate) {
+	for {
+		s, ok := liberty_statement(l); if !ok { return }
+		if s.group { liberty_skip_body(l); continue }
+		switch s.name {
+		case "variable_1": t.variables[0] = s.value
+		case "variable_2": t.variables[1] = s.value
+		case "variable_3": t.variables[2] = s.value
+		case "index_1": t.indices[0] = s.value
+		case "index_2": t.indices[1] = s.value
+		case "index_3": t.indices[2] = s.value
+		}
+	}
+}
+
+liberty_numbers :: proc(l: ^Lexer, raw: string, dest: ^[dynamic]f64) -> int {
+	first := len(dest)
+	start := 0
+	for i in 0..=len(raw) {
+		if i == len(raw) || raw[i] <= ' ' || raw[i] == ',' || raw[i] == '"' || raw[i] == '\\' {
+			if start < i { append(dest, liberty_number(l, raw[start:i])) }
+			start = i+1
+		}
+	}
+	return len(dest)-first
+}
+
+liberty_axis :: proc(l: ^Lexer, imp: ^LibertyTimingImport, kind: LibertyAxisKind, raw: string) -> int {
+	key := LibertyAxisKey{kind, raw}
+	if id, found := imp.axes[key]; found { return id }
+	db := imp.db
+	start := len(db.points)
+	n := liberty_numbers(l, raw, &db.points)
+	lexer_ensure(l, n > 0, "Missing NLDM axis")
+	for i in start+1 ..< len(db.points) { lexer_ensure(l, db.points[i] > db.points[i-1], "NLDM indices must increase") }
+	append(&db.axes, LibertyAxis{kind, {start, n}})
+	id := len(db.axes)
+	imp.axes[key] = id
+	return id
+}
+
+// Manual: lu_table_template and cell_rise/cell_fall, rise/fall_transition.
+// Template dimensions are in declaration order, not necessarily slew then load.
+liberty_read_delay_table :: proc(l: ^Lexer, imp: ^LibertyTimingImport, name: string) -> int {
+	db := imp.db
+	t, found := imp.templates[liberty_unquote(name)]
+	scalar := liberty_unquote(name) == "scalar"
+	lexer_ensure(l, found || scalar, "Undefined timing table template")
+	kinds: [2]LibertyAxisKind
+	dims := 0
+	for variable, i in t.variables {
+		if variable == "" { continue }
+		if i != dims || i >= 2 { liberty_skip_body(l); return 0 }
+		switch variable {
+		case "input_net_transition": kinds[i] = .Slew
+		case "total_output_net_capacitance": kinds[i] = .Load
+		case: liberty_skip_body(l); return 0
+		}
+		dims += 1
+	}
+	lexer_ensure(l, scalar || dims > 0, "Missing delay table variables")
+	table := LibertyTable{values = {first = len(imp.samples)}}
+	for {
+		s, ok := liberty_statement(l); if !ok { break }
+		if s.group { liberty_skip_body(l); continue }
+		switch s.name {
+		case "index_1", "index_2":
+			i := int(s.name == "index_2")
+			lexer_ensure(l, i < dims && table.values.count == 0, "Unexpected timing table index")
+			if base := t.indices[i]; base != "" {
+				base_id := liberty_axis(l, imp, kinds[i], base)
+				id := liberty_axis(l, imp, kinds[i], s.value)
+				lexer_ensure(l, db.axes[id-1].points.count == db.axes[base_id-1].points.count, "Timing index override changes dimensions")
+			}
+			t.indices[i] = s.value
+		case "values":
+			lexer_ensure(l, table.values.count == 0, "Duplicate table values")
+			sizes := [2]int{1, 1}
+			for i in 0..<dims {
+				table.axes[i] = liberty_axis(l, imp, kinds[i], t.indices[i])
+				sizes[i] = db.axes[table.axes[i]-1].points.count
+			}
+			rows := Lexer{src = transmute([]byte)s.value, filepath = l.filepath}
+			if dims < 2 {
+				// 1-D libraries use either one vector or one quoted scalar per row.
+				liberty_numbers(l, s.value, &imp.samples)
+			} else {
+				for {
+					row := liberty_next_token(&rows); if row.kind == .EOF { break }
+					lexer_ensure(l, row.kind == .Quoted, "Expected a quoted NLDM row")
+					lexer_ensure(l, liberty_numbers(l, s.value[row.start:row.end], &imp.samples) == sizes[1], "Incorrect NLDM row width")
+					sep := liberty_next_token(&rows); if sep.kind == .EOF { break }
+					lexer_ensure(l, sep.kind == .Comma, "Expected comma between table rows")
+				}
+			}
+			table.values.count = len(imp.samples)-table.values.first
+			lexer_ensure(l, table.values.count == sizes[0]*sizes[1], "Incorrect NLDM sample count")
+		}
+	}
+	lexer_ensure(l, table.values.count > 0, "Missing NLDM table values")
+	append(&db.tables, table)
+	return len(db.tables)
+}
+
+liberty_read_timing :: proc(l: ^Lexer, imp: ^LibertyTimingImport) -> (p: LibertyPendingArc, characterized: bool) {
+	for {
+		s, ok := liberty_statement(l); if !ok { return }
+		if s.group {
+			switch s.name {
+			case "cell_rise": p.delay[.Rise] = liberty_read_delay_table(l, imp, s.value)
+			case "cell_fall": p.delay[.Fall] = liberty_read_delay_table(l, imp, s.value)
+			case "rise_transition": p.slew[.Rise] = liberty_read_delay_table(l, imp, s.value)
+			case "fall_transition": p.slew[.Fall] = liberty_read_delay_table(l, imp, s.value)
+			case: liberty_skip_body(l); continue
+			}
+			characterized = true
+			continue
+		}
+		switch s.name {
+		case "related_pin": p.sources = s.value
+		case "when": p.condition = s.value
+		case "mode": p.mode_dependent = true // Requires mode selection, not just pin values.
+		case "default_timing": p.default_timing = s.value == "true"
+		case "timing_sense":
+			switch s.value {
+			case "positive_unate": p.sense = .positive_unate
+			case "negative_unate": p.sense = .negative_unate
+			case "non_unate": p.sense = .non_unate
+			case: lexer_panic(l, "Unknown timing_sense")
+			}
+		case "timing_type":
+			switch s.value {
+			case "combinational": p.kind = .combinational
+			case "combinational_rise": p.kind = .combinational_rise
+			case "combinational_fall": p.kind = .combinational_fall
+			case "rising_edge": p.kind = .rising_edge
+			case "falling_edge": p.kind = .falling_edge
+			case "preset": p.kind = .preset
+			case "clear": p.kind = .clear
+			case: p.kind = .Other
+			}
+		}
+	}
+}
+
+liberty_pin_id :: proc(cell: ^LibertyCell, name: string) -> int {
+	for pin, i in cell.pins { if pin.name == name { return i } }
+	return -1
+}
+
+liberty_bind_arcs :: proc(imp: ^LibertyTimingImport, cell: ^LibertyCell) {
+	db := imp.db
+	for &pin, i in cell.pins {
+		pin.logic = liberty_compile_logic(db, cell, pin.function)
+		r := pin.arcs
+		pin.arcs = {first = len(db.arcs)}
+		for p in imp.pending[r.first:][:r.count] {
+			arc := p.arc
+			arc.to_pin = i
+			arc.condition = strings.clone(p.condition)
+			arc.guard = liberty_compile_logic(db, cell, p.condition)
+			if p.sources == "" { db.unbound_arcs += 1 }
+			sources := p.sources
+			for source in strings.fields_iterator(&sources) {
+				arc.from_pin = liberty_pin_id(cell, source)
+				if arc.from_pin < 0 { db.unbound_arcs += 1; continue }
+				append(&db.arcs, arc)
+				pin.arcs.count += 1
+			}
+		}
+	}
+	clear(&imp.pending)
+}
+
+// Normalize exactly once, after all library attributes are known. An absent
+// capacitance unit is not 1 pF: such a load-dependent query is unavailable.
+liberty_normalize_timing :: proc(lib: ^LibertyLibrary, samples: []f64) {
+	ps_per_unit := [TimeUnit]f64{.PS_1=1, .PS_10=10, .PS_100=100, .NS_1=1000}
+	ps := ps_per_unit[lib.time_unit]
+	db := &lib.nldm
+	db.samples = make([]f64, len(samples))
+	for v, i in samples { db.samples[i] = v * ps }
+	for a in db.axes {
+		scale := ps if a.kind == .Slew else db.ff_per_cap_unit
+		for &v in db.points[a.points.first:][:a.points.count] { v *= scale }
+	}
+	for &cell in lib.cells { for &p in cell.pins {
+		p.capacitance_ff *= db.ff_per_cap_unit
+		p.has_capacitance = p.has_capacitance && db.ff_per_cap_unit > 0
+	} }
+}
+
+// Engine policy (not a Liberty extrapolation rule): interpolate only inside
+// the characterized domain. IDs, units and dimensions are bound before here.
+liberty_lookup_ps :: proc(db: ^LibertyTimingDB, id: int, input_slew_ps, load_ff: f64) -> (f64, bool) {
+	if id <= 0 || id > len(db.tables) { return 0, false }
+	t := db.tables[id-1]
+	lo, hi: [2]int
+	f: [2]f64
+	stride := 1
+	for axis_id, i in t.axes {
+		if axis_id == 0 { break }
+		a := db.axes[axis_id-1]
+		if a.kind == .Load && db.ff_per_cap_unit == 0 { return 0, false }
+		x := input_slew_ps if a.kind == .Slew else load_ff
+		v := db.points[a.points.first:][:a.points.count]
+		if !(v[0] <= x && x <= v[len(v)-1]) { return 0, false }
+		if i == 1 { stride = len(v) }
+		left, right := 0, len(v)-1
+		for left+1 < right { mid := (left+right)/2; if v[mid] <= x { left = mid } else { right = mid } }
+		lo[i], hi[i] = left, right
+		if left != right { f[i] = (x-v[left])/(v[right]-v[left]) }
+	}
+	v := db.samples[t.values.first:][:t.values.count]
+	a, b := v[lo[0]*stride+lo[1]], v[lo[0]*stride+hi[1]]
+	c, d := v[hi[0]*stride+lo[1]], v[hi[0]*stride+hi[1]]
+	return (1-f[0])*((1-f[1])*a+f[1]*b) + f[0]*((1-f[1])*c+f[1]*d), true
+}
+
+// Caller binds an arc and chooses the output edge using type/sense. This is
+// characterization lookup, not timing graph traversal or default-arc selection.
+liberty_arc_delay_slew :: proc(db: ^LibertyTimingDB, arc_id: int, edge: LibertyEdge, input_slew_ps, load_ff: f64, pins: []bool = nil, scratch: []bool = nil) -> (delay_ps, slew_ps: f64, available: bool) {
+	if arc_id < 0 || arc_id >= len(db.arcs) { return }
+	arc := &db.arcs[arc_id]
+	if arc.mode_dependent || arc.kind == .Other { return }
+	if arc.condition != "" {
+		active, ok := liberty_eval_logic(db, arc.guard, pins, scratch)
+		if !ok || !active { return }
+	}
+	delay, d_ok := liberty_lookup_ps(db, arc.delay[edge], input_slew_ps, load_ff)
+	slew, s_ok := liberty_lookup_ps(db, arc.slew[edge], input_slew_ps, load_ff)
+	if !d_ok || !s_ok { return }
+	return delay, slew, true
+}
+
+// R-2020.09, function and when: inversion, XOR, AND (including space), OR,
+// in decreasing precedence. Nonnegative operands index the cell's scalar pins.
+LibertyLogicOp :: enum i32 { Not = -1, Xor = -2, And = -3, Or = -4, Zero = -5, One = -6 }
+
+liberty_compile_logic :: proc(db: ^LibertyTimingDB, cell: ^LibertyCell, text: string) -> LibertySpan {
+	if text == "" { return {} }
+	start := len(db.program)
+	rest := text
+	if !liberty_logic_expr(db, cell, &rest, 1) || strings.trim_space(rest) != "" {
+		// Bus selectors and sequential state variables need other binding contexts.
+		// Keep their source expression, never replace an unresolved guard with true.
+		resize(&db.program, start)
+		return {}
+	}
+	return {start, len(db.program)-start}
+}
+
+liberty_logic_expr :: proc(db: ^LibertyTimingDB, cell: ^LibertyCell, rest: ^string, precedence: int) -> bool {
+	s := strings.trim_left_space(rest^)
+	if s == "" { return false }
+	switch s[0] {
+	case '!':
+		rest^ = s[1:]
+		if !liberty_logic_expr(db, cell, rest, 4) { return false }
+		append(&db.program, i32(LibertyLogicOp.Not))
+	case '(':
+		rest^ = s[1:]
+		if !liberty_logic_expr(db, cell, rest, 1) { return false }
+		s = strings.trim_left_space(rest^)
+		if s == "" || s[0] != ')' { return false }
+		rest^ = s[1:]
+	case:
+		n := 0
+		for n < len(s) && lexer_is_ident_char(s[n]) { n += 1 }
+		if n == 0 { return false }
+		switch name := s[:n]; name {
+		case "0": append(&db.program, i32(LibertyLogicOp.Zero))
+		case "1": append(&db.program, i32(LibertyLogicOp.One))
+		case:
+			id := liberty_pin_id(cell, name); if id < 0 { return false }
+			append(&db.program, i32(id))
+		}
+		rest^ = s[n:]
+	}
+	for {
+		s = strings.trim_left_space(rest^)
+		if s == "" || s[0] == ')' { return true }
+		op: LibertyLogicOp
+		rank, consume := 0, 1
+		switch s[0] {
+		case '\'': append(&db.program, i32(LibertyLogicOp.Not)); rest^ = s[1:]; continue
+		case '^': op, rank = .Xor, 3
+		case '*', '&': op, rank = .And, 2
+		case '+', '|': op, rank = .Or, 1
+		case:
+			if len(s) == len(rest^) { return false }
+			op, rank, consume = .And, 2, 0
+		}
+		if rank < precedence { return true }
+		rest^ = s[consume:]
+		if !liberty_logic_expr(db, cell, rest, rank+1) { return false }
+		append(&db.program, i32(op))
+	}
+}
+
+// Reuse caller scratch between arcs. program.count entries are always enough.
+liberty_eval_logic :: proc(db: ^LibertyTimingDB, program: LibertySpan, pins, scratch: []bool) -> (bool, bool) {
+	n := 0
+	for code in db.program[program.first:][:program.count] {
+		if code >= 0 || code == i32(LibertyLogicOp.Zero) || code == i32(LibertyLogicOp.One) {
+			if n >= len(scratch) || int(code) >= len(pins) { return false, false }
+			scratch[n] = pins[code] if code >= 0 else code == i32(LibertyLogicOp.One)
+			n += 1
+		} else {
+			#partial switch LibertyLogicOp(code) {
+			case .Not: scratch[n-1] = !scratch[n-1]
+			case .And: n -= 1; scratch[n-1] = scratch[n-1] && scratch[n]
+			case .Or: n -= 1; scratch[n-1] = scratch[n-1] || scratch[n]
+			case .Xor: n -= 1; scratch[n-1] = scratch[n-1] != scratch[n]
+			}
+		}
+	}
+	if n != 1 { return false, false }
+	return scratch[0], true
 }

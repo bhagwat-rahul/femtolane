@@ -44,6 +44,44 @@ test_liberty_cell_creation :: proc(_: ^testing.T) {
 	assert(libraries[0].cells[0].pins[4].name == "Y")
 	assert(libraries[0].cells[0].pins[4].direction == "output")
 	assert(libraries[0].cells[0].pins[4].function == "(A&B)")
+	pins := library.cells[0].pins
+	id := pins[4].arcs.first
+	arc := library.nldm.arcs[id]
+	assert(pins[4].arcs.count == 2 && pins[arc.from_pin].name == "A" && arc.to_pin == 4 && arc.sense == .positive_unate)
+	assert(pins[arc.from_pin].has_capacitance && abs(pins[arc.from_pin].capacitance_ff-0.3149) < 1e-9)
+	delay, slew, ok := main.liberty_arc_delay_slew(&library.nldm, id, .Rise, 2, 1)
+	assert(ok && delay == 13.77 && slew == 6.183)
+}
+
+@(test)
+test_liberty_conditional_delay :: proc(_: ^testing.T) {
+	arena: virtual.Arena
+	a := test_create_arena_allocator(&arena)
+	defer virtual.arena_destroy(&arena)
+	source := `library(x) {
+		capacitive_load_unit(0.5,pf);
+		lu_table_template(t) { variable_1 : total_output_net_capacitance; variable_2 : input_net_transition;
+			index_1("9,10"); index_2("1,3,7"); }
+		cell(gate) { pin(Y) { function : "A B' ^ C";
+			timing() { related_pin : "A B"; when : "A B' ^ C";
+				cell_rise(t) { index_1("2,4"); values("1,3,7", "5,15,35"); }
+				rise_transition(scalar) { values("0.25"); }
+			} } pin(A,B,C) { direction : input; } }
+	}`
+	lib := main.liberty_parse_source(transmute([]byte)source, "<conditional NLDM>", a, "")
+	db := &lib.nldm
+	assert(len(db.arcs) == 2 && db.arcs[0].from_pin == 1 && db.arcs[1].from_pin == 2)
+	states := [4]bool{false, true, false, false}
+	stack: [8]bool
+	delay, slew, ok := main.liberty_arc_delay_slew(db, 1, .Rise, 2000, 1250, states[:], stack[:])
+	assert(ok && delay == 4000 && slew == 250)
+	_, _, outside := main.liberty_arc_delay_slew(db, 1, .Rise, 2000, 999, states[:], stack[:])
+	_, _, missing := main.liberty_arc_delay_slew(db, 1, .Fall, 2000, 1250, states[:], stack[:])
+	assert(!outside && !missing)
+	states[1], states[3] = false, true // A AND ((NOT B) XOR C), not (A AND (NOT B)) XOR C.
+	_, _, enabled := main.liberty_arc_delay_slew(db, 0, .Rise, 2000, 1250, states[:], stack[:])
+	value, resolved := main.liberty_eval_logic(db, lib.cells[0].pins[0].logic, states[:], stack[:])
+	assert(!enabled && resolved && !value)
 }
 
 @(test)
