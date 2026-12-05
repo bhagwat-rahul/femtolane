@@ -135,9 +135,7 @@ test_lef_parse :: proc(_: ^testing.T) {
 	lef_parse_arena: virtual.Arena
 	lef_parse_allocator := test_create_arena_allocator(&lef_parse_arena)
 	defer virtual.arena_destroy(&lef_parse_arena)
-	lef_database := main.lef_create_new_database(lef_parse_allocator)
-	main.lef_read_file_into_database(TECHLEF_FILEPATH, lef_parse_allocator, &lef_database)
-	main.lef_read_file_into_database(LEF_FILEPATH, lef_parse_allocator, &lef_database)
+	lef_database := main.lef_read_files({TECHLEF_FILEPATH, LEF_FILEPATH}, lef_parse_allocator)
 	assert(lef_database.manufacturing_grid_value == 1)
 	assert(lef_database.layers[0].properties[0].value == "BACKSIDE ;")
 	macro := lef_database.macros[0]
@@ -145,7 +143,34 @@ test_lef_parse :: proc(_: ^testing.T) {
 	assert(macro.size.size_width_dbu == 336 && macro.size.size_height_dbu == 288)
 	port := lef_database.ports[macro.pins[0].ports.first]
 	shape := lef_database.shapes[port.first]
-	assert(lef_database.points[shape.points.first + 1][1] == 258)
+	assert(shape.kind == .Rect && shape.rect.hi[1] == 258)
+}
+
+@(test)
+test_lef_mixed_obstructions :: proc(_: ^testing.T) {
+	source := `UNITS DATABASE MICRONS 1000 ; END UNITS
+	MACRO mixed OBS LAYER metal1 ;
+	POLYGON 1 2  4 2  4 6  1 6 ;
+	RECT -3 5  7 11 ;
+	POLYGON 0 0  2 0  2 1  1 1  1 3  0 3 ;
+	END END mixed END LIBRARY`
+	f, err := os.create_temp_file("", "mixed-*.lef")
+	assert(err == nil)
+	defer os.close(f)
+	defer os.remove(os.name(f))
+	n, write_err := os.write(f, transmute([]byte)source)
+	assert(write_err == nil && n == len(source))
+	arena: virtual.Arena
+	a := test_create_arena_allocator(&arena)
+	defer virtual.arena_destroy(&arena)
+	db := main.lef_read_files({os.name(f)}, a)
+	obs := db.macros[0].obstruction
+	shapes := db.shapes[obs.first:][:obs.count]
+	assert(len(shapes) == 3 && shapes[0].kind == .Polygon && shapes[2].kind == .Polygon)
+	assert(shapes[1].kind == .Rect && shapes[1].rect == {{-3000, 5000}, {7000, 11000}})
+	first, last := shapes[0].polygon, shapes[2].polygon
+	assert(first.count == 4 && db.polygon_points[first.first] == {1000, 2000})
+	assert(last.count == 6 && db.polygon_points[last.first + 4] == {1000, 3000})
 }
 
 @(test)
@@ -154,9 +179,7 @@ test_sky130_hd_lef :: proc(_: ^testing.T) {
 	arena: virtual.Arena
 	a := test_create_arena_allocator(&arena)
 	defer virtual.arena_destroy(&arena)
-	db := main.lef_create_new_database(a)
-	main.lef_read_file_into_database(DIR + "sky130_fd_sc_hd__nom.tlef", a, &db)
-	main.lef_read_file_into_database(DIR + "sky130_fd_sc_hd.lef", a, &db)
+	db := main.lef_read_files({DIR + "sky130_fd_sc_hd__nom.tlef", DIR + "sky130_fd_sc_hd.lef"}, a)
 	assert(db.version == .LEF_57 && len(db.layers) == 14 && len(db.via_rules) == 25)
 	assert(len(db.macros) == 437 && len(db.ports) == 3544 && len(db.shapes) == 22849)
 	cell := db.macros[0]
@@ -164,7 +187,7 @@ test_sky130_hd_lef :: proc(_: ^testing.T) {
 	ground := cell.pins[4]
 	assert(ground.name == "VGND" && ground.direction == .INOUT && ground.shape == .ABUTMENT)
 	shape := db.shapes[db.ports[ground.ports.first].first]
-	assert(db.layers[shape.layer].name == "met1" && db.points[shape.points.first] == {0, -240})
+	assert(db.layers[shape.layer].name == "met1" && shape.kind == .Rect && shape.rect.lo == {0, -240})
 	gate := db.pin_antenna_areas[cell.pins[0].antenna_areas.first]
 	assert(gate.kind == .ANTENNAGATEAREA && gate.layer == -1 && gate.area == 126000)
 	curve := db.layers[db.layer_ids["li1"]].antenna_rules[0].ratio.([dynamic][2]f64)
@@ -178,8 +201,7 @@ when IHP_TECH_LEF != "" {
 		arena: virtual.Arena
 		a := test_create_arena_allocator(&arena)
 		defer virtual.arena_destroy(&arena)
-		db := main.lef_create_new_database(a)
-		main.lef_read_file_into_database(IHP_TECH_LEF, a, &db)
+		db := main.lef_read_files({IHP_TECH_LEF}, a)
 		via1 := db.layer_ids["Via1"]
 		cut := db.layers[via1].layer_data.(main.LefCutLayer)
 		assert(cut.min_spacing == 220 && cut.adjacent[0] == {3, 311, 290})
@@ -189,8 +211,8 @@ when IHP_TECH_LEF != "" {
 			assert(via.resistance == 200000 && via.shapes.count == 4)
 			shapes := db.via_shapes[via.shapes.first:][:via.shapes.count]
 			assert(shapes[1].layer == via1 && shapes[2].layer == via1)
-			assert(db.points[shapes[1].points.first] == {-95, -95})
-			assert(db.points[shapes[2].points.first] == {-95, 315})
+			assert(shapes[1].kind == .Rect && shapes[1].rect.lo == {-95, -95})
+			assert(shapes[2].kind == .Rect && shapes[2].rect.lo == {-95, 315})
 			return
 		}
 		assert(false, "Via1_DC1B not found")
@@ -204,9 +226,7 @@ when ASAP7_LEF_DIR != "" {
 		arena: virtual.Arena
 		a := test_create_arena_allocator(&arena)
 		defer virtual.arena_destroy(&arena)
-		db := main.lef_create_new_database(a)
-		main.lef_read_file_into_database(ASAP7_LEF_DIR + "/asap7_tech_1x_201209.lef", a, &db)
-		main.lef_read_file_into_database(ASAP7_LEF_DIR + "/asap7sc7p5t_28_R_1x_220121a.lef", a, &db)
+		db := main.lef_read_files({ASAP7_LEF_DIR + "/asap7_tech_1x_201209.lef", ASAP7_LEF_DIR + "/asap7sc7p5t_28_R_1x_220121a.lef"}, a)
 		assert(len(db.macros) == 212 && len(db.shapes) == 5697)
 		assert(db.macros[0].name == "A2O1A1Ixp33_ASAP7_75t_R")
 		m1 := db.layers[db.layer_ids["M1"]]

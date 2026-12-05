@@ -37,8 +37,10 @@ package main
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:reflect"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "file_picker"
@@ -139,16 +141,16 @@ LefDatabase :: struct {
 	placement_sites:          [dynamic]LefPlacementSite,
 	layers:                   [dynamic]LefLayer,
 	layer_ids:                map[string]LefLayerIndex,
-	shapes:                   [dynamic]LefShape,
-	via_shapes:               [dynamic]LefShape,
-	geometry_spacing:         [dynamic]LefGeometrySpacing,
-	ports:                    [dynamic]LefPort,
-	points:                   [dynamic][2]LefDistance,
-	pin_antenna_areas:        [dynamic]LefPinAntennaArea,
+	shapes:                   []LefShape,
+	via_shapes:               []LefShape,
+	geometry_spacing:         []LefGeometrySpacing,
+	ports:                    []LefPort,
+	polygon_points:           [][2]LefDistance,
+	pin_antenna_areas:        []LefPinAntennaArea,
 	vias:                     [dynamic]LefVia,
 	via_rules:                [dynamic]LefViaRule,
 	property_definitions:     [dynamic]LefPropertyDefinitions,
-	macros:                   [dynamic]LefMacro,
+	macros:                   []LefMacro,
 	manufacturing_grid_value: LefDistance,
 	max_via_stack:            LefMaxViaStack,
 	same_net_spacing:         [dynamic]LefSameNetSpacing,
@@ -416,7 +418,7 @@ LefMacro :: struct {
 	size:                LefSizeWidthByHeight,
 	symmetry:            LefPlacementSiteSymmetry,
 	site:                int, // Index in placement_sites, or -1.
-	pins:                [dynamic]LefMacroPin,
+	pins:                []LefMacroPin,
 	obstruction:         LefRange,
 	properties:          [dynamic]LefProperty,
 	// TODO(rahul): Bunch of other things within each macro
@@ -452,7 +454,12 @@ LefRange :: struct { first, count: int }
 LefPortClass :: enum u8 { NONE, CORE, BUMP }
 LefPort :: struct { using shapes: LefRange, class: LefPortClass }
 LefGeometrySpacing :: struct { shapes: LefRange, spacing: LefDistance }
-LefShape :: struct { layer: LefLayerIndex, points: LefRange } // Two points for a rectangle, three or more for a polygon.
+LefRect :: struct { lo, hi: [2]LefDistance }
+LefShape :: struct {
+	layer: LefLayerIndex,
+	kind: enum u8 { Rect, Polygon },
+	using geometry: struct #raw_union { rect: LefRect, polygon: LefRange }, // Polygon vertices in polygon_points.
+}
 LefPinAntennaArea :: struct {
 	using value: struct #raw_union { area: LefArea, ratio: f64 },
 	layer: LefLayerIndex, // -1 means all layers
@@ -543,7 +550,22 @@ LefConvertFactorDistanceMicrons :: enum {
 	DBU_20000,
 }
 
-lef_create_new_database :: proc(allocator: mem.Allocator) -> LefDatabase {
+// Grow across the whole ordered tech + cell stack. Persistent ranges use indices, not pointers into these buffers.
+LefImport :: struct {
+	shapes, via_shapes: [dynamic]LefShape,
+	geometry_spacing: [dynamic]LefGeometrySpacing,
+	ports: [dynamic]LefPort,
+	polygon_points: [dynamic][2]LefDistance,
+	pin_antenna_areas: [dynamic]LefPinAntennaArea,
+	macros: [dynamic]LefMacro,
+	pins: [dynamic]LefMacroPin, // reused for each macro
+}
+
+lef_read_files :: proc(filepaths: []string, allocator: mem.Allocator) -> LefDatabase {
+	scratch: virtual.Arena
+	ensure(virtual.arena_init_growing(&scratch) == nil, "Cannot initialize LEF scratch arena")
+	defer virtual.arena_destroy(&scratch)
+	build: LefImport
 	lef_database := LefDatabase {
 		version                  = LefVersion{},
 		bus_bit_chars            = LEF_DEFAULT_BUS_BIT_CHARS,
@@ -556,25 +578,30 @@ lef_create_new_database :: proc(allocator: mem.Allocator) -> LefDatabase {
 		fixed_mask               = false, // default false, make true if sttmt found
 		layers                   = make([dynamic]LefLayer, allocator),
 		layer_ids                = make(map[string]LefLayerIndex, allocator),
-		shapes                   = make([dynamic]LefShape, allocator),
-		via_shapes               = make([dynamic]LefShape, allocator),
-		geometry_spacing         = make([dynamic]LefGeometrySpacing, allocator),
-		ports                    = make([dynamic]LefPort, allocator),
-		points                   = make([dynamic][2]LefDistance, allocator),
-		pin_antenna_areas        = make([dynamic]LefPinAntennaArea, allocator),
 		vias                     = make([dynamic]LefVia, allocator),
 		via_rules                = make([dynamic]LefViaRule, allocator),
 		property_definitions     = make([dynamic]LefPropertyDefinitions, allocator),
-		macros                   = make([dynamic]LefMacro, allocator),
 		manufacturing_grid_value = 0, // not sure yet if good to start w 0 default
 		max_via_stack            = LefMaxViaStack{},
 		same_net_spacing         = make([dynamic]LefSameNetSpacing, allocator),
 		non_default_rules        = make([dynamic]LefNonDefaultRule, allocator),
 	}
+	{
+		context.allocator = virtual.arena_allocator(&scratch) // Build arrays inherit this on first append.
+		for path in filepaths { lef_read_file_into_database(path, allocator, &lef_database, &build) }
+	}
+	lef_database.polygon_points = slice.clone(build.polygon_points[:], allocator) or_else panic("Cannot allocate LEF polygon points")
+	lef_database.shapes = slice.clone(build.shapes[:], allocator) or_else panic("Cannot allocate LEF shapes")
+	lef_database.via_shapes = slice.clone(build.via_shapes[:], allocator) or_else panic("Cannot allocate LEF via shapes")
+	lef_database.geometry_spacing = slice.clone(build.geometry_spacing[:], allocator) or_else panic("Cannot allocate LEF geometry spacing")
+	lef_database.ports = slice.clone(build.ports[:], allocator) or_else panic("Cannot allocate LEF ports")
+	lef_database.pin_antenna_areas = slice.clone(build.pin_antenna_areas[:], allocator) or_else panic("Cannot allocate LEF antenna areas")
+	lef_database.macros = slice.clone(build.macros[:], allocator) or_else panic("Cannot allocate LEF macros")
 	return lef_database
 }
 
-lef_read_file_into_database :: proc(filepath: string = "", allocator: mem.Allocator = context.temp_allocator, lef_database: ^LefDatabase) {
+@(private="file")
+lef_read_file_into_database :: proc(filepath: string, allocator: mem.Allocator, lef_database: ^LefDatabase, build: ^LefImport) {
 	resolved_lef_path := filepath
 	if len(resolved_lef_path) == 0 {
 		fmt.println("Please select a lef file")
@@ -591,7 +618,7 @@ lef_read_file_into_database :: proc(filepath: string = "", allocator: mem.Alloca
 	ensure(err == nil, fmt.tprint("Lef File Read Error:", err))
 	defer delete(data, heap)
 
-	l := LefCursor{lexer = Lexer{src = data, filepath = resolved_lef_path}, db_allocator = allocator}
+	l := LefCursor{lexer = Lexer{src = data, filepath = resolved_lef_path}, db_allocator = allocator, build = build}
 	for lef_peek(&l).kind != .EOF {
 		lef_handle_statement(&l, lef_database, allocator)
 	}
@@ -605,6 +632,7 @@ LefToken :: struct {
 }
 LefCursor :: struct {
 	lexer:     Lexer,
+	build:     ^LefImport,
 	db_allocator: mem.Allocator, // Token text borrows the input; only stored strings are cloned here.
 	token:     LefToken,
 	has_token: bool,
@@ -920,7 +948,6 @@ lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: m
 		name        = lef_owned_name(l),
 		class       = .CORE, // default class
 		fixed_mask  = false, // default
-		pins        = make([dynamic]LefMacroPin, allocator),
 		site        = -1,
 		properties  = make([dynamic]LefProperty, 0, 0, allocator),
 	}
@@ -985,14 +1012,16 @@ lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: m
 		lef_consume_statement_end(l)
 	}
 	lef_consume_section_end(l, macro.name)
-	append(&lef_database.macros, macro)
+	macro.pins = slice.clone(l.build.pins[:], allocator) or_else panic("Cannot allocate LEF pins")
+	clear(&l.build.pins)
+	append(&l.build.macros, macro)
 }
 
 lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^LefMacro) {
 	pin := LefMacroPin {
 		name  = lef_owned_name(l),
-		ports = {first = len(lef_database.ports)},
-		antenna_areas = {first = len(lef_database.pin_antenna_areas)},
+		ports = {first = len(l.build.ports)},
+		antenna_areas = {first = len(l.build.pin_antenna_areas)},
 	}
 	model := LefAntennaModel.OXIDE1
 	pin_loop: for {
@@ -1024,7 +1053,7 @@ lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^
 				lef_ensure(l, lef_expect(l, .Ident) == "LAYER", "Expected LAYER")
 				entry.layer = lef_layer_ref(l, lef_database)
 			}
-			append(&lef_database.pin_antenna_areas, entry)
+			append(&l.build.pin_antenna_areas, entry)
 			pin.antenna_areas.count += 1
 		case "USE":
 			use_str := lef_expect(l, .Ident)
@@ -1034,7 +1063,7 @@ lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^
 		case "PORT":
 			port: LefPort
 			port.shapes = lef_read_geometries(l, lef_database, &port.class)
-			append(&lef_database.ports, port)
+			append(&l.build.ports, port)
 			pin.ports.count += 1
 			continue pin_loop
 		case "END": break pin_loop
@@ -1043,12 +1072,12 @@ lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^
 		lef_consume_statement_end(l)
 	}
 	lef_consume_section_end(l, pin.name)
-	append(&macro.pins, pin)
+	append(&l.build.pins, pin)
 }
 
 // LEF 6.0, Layer Geometries: each LAYER applies to subsequent shapes in this PORT or OBS.
 lef_read_geometries :: proc(l: ^LefCursor, db: ^LefDatabase, class: ^LefPortClass = nil) -> LefRange {
-	first := len(db.shapes)
+	first := len(l.build.shapes)
 	layer := LefLayerIndex(-1)
 	override := -1
 	for {
@@ -1064,13 +1093,13 @@ lef_read_geometries :: proc(l: ^LefCursor, db: ^LefDatabase, class: ^LefPortClas
 			override = -1
 			if lef_peek(l).kind != .Semicolon {
 				lef_ensure(l, lef_expect(l, .Ident) == "SPACING", "Expected layer SPACING")
-				override = len(db.geometry_spacing)
-				append(&db.geometry_spacing, LefGeometrySpacing{{len(db.shapes), 0}, lef_scan_distance(l, db)})
+				override = len(l.build.geometry_spacing)
+				append(&l.build.geometry_spacing, LefGeometrySpacing{{len(l.build.shapes), 0}, lef_scan_distance(l, db)})
 			}
 		case "RECT", "POLYGON":
-			append(&db.shapes, lef_read_shape(l, db, layer, keyword))
-			if override >= 0 { db.geometry_spacing[override].shapes.count += 1 }
-		case "END": return {first, len(db.shapes)-first}
+			append(&l.build.shapes, lef_read_shape(l, db, layer, keyword))
+			if override >= 0 { l.build.geometry_spacing[override].shapes.count += 1 }
+		case "END": return {first, len(l.build.shapes)-first}
 		case: lef_panic(l, fmt.tprint("Unsupported layer geometry", keyword))
 		}
 		lef_consume_statement_end(l)
@@ -1079,15 +1108,21 @@ lef_read_geometries :: proc(l: ^LefCursor, db: ^LefDatabase, class: ^LefPortClas
 
 lef_read_shape :: proc(l: ^LefCursor, db: ^LefDatabase, layer: LefLayerIndex, keyword: string) -> LefShape {
 	lef_ensure(l, layer >= 0, "Geometry must follow LAYER")
-	start := len(db.points)
+	if keyword == "RECT" {
+		shape := LefShape{layer = layer, kind = .Rect}
+		shape.rect.lo = {lef_scan_distance(l, db), lef_scan_distance(l, db)}
+		shape.rect.hi = {lef_scan_distance(l, db), lef_scan_distance(l, db)}
+		return shape // Caller consumes the required semicolon immediately after the two corners.
+	}
+	start := len(l.build.polygon_points)
 	for lef_peek(l).kind != .Semicolon {
 		x := lef_scan_distance(l, db)
 		y := lef_scan_distance(l, db)
-		append(&db.points, [2]LefDistance{x, y})
+		append(&l.build.polygon_points, [2]LefDistance{x, y})
 	}
-	n := len(db.points)-start
-	lef_ensure(l, n == 2 if keyword == "RECT" else n >= 3, "Invalid number of geometry points")
-	return {layer, {start, n}}
+	n := len(l.build.polygon_points)-start
+	lef_ensure(l, n >= 3, "Polygon requires at least three points")
+	return {layer = layer, kind = .Polygon, polygon = {start, n}}
 }
 
 lef_create_layer :: proc(l: ^LefCursor, lef_database: ^LefDatabase, lef_allocator: mem.Allocator) {
@@ -1251,7 +1286,7 @@ lef_create_layer :: proc(l: ^LefCursor, lef_database: ^LefDatabase, lef_allocato
 }
 
 lef_create_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
-	via := LefVia{shapes = {first = len(lef_database.via_shapes)}}
+	via := LefVia{shapes = {first = len(l.build.via_shapes)}}
 	via.name = lef_owned_name(l)
 	via_property := lef_expect(l, .Ident)
 	if via_property == "DEFAULT" {
@@ -1264,7 +1299,7 @@ lef_create_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 		case "RESISTANCE": via.resistance = lef_scan_resistance(l, lef_database)
 		case "LAYER": layer = lef_layer_ref(l, lef_database)
 		case "RECT", "POLYGON":
-			append(&lef_database.via_shapes, lef_read_shape(l, lef_database, layer, via_property))
+			append(&l.build.via_shapes, lef_read_shape(l, lef_database, layer, via_property))
 			via.shapes.count += 1
 		case "LAYERS": lef_add_layers_to_via(l, lef_database, &via)
 		case "END": break via_loop
