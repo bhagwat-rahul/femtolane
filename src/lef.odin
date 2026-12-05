@@ -638,8 +638,6 @@ LefCursor :: struct {
 	has_token: bool,
 }
 
-lef_is_digit :: #force_inline proc(c: byte) -> bool { return '0' <= c && c <= '9' }
-
 lef_next_token :: proc(l: ^Lexer) -> LefToken {
 	for {
 		lexer_skip_newlines_and_whitespaces(l)
@@ -661,22 +659,22 @@ lef_next_token :: proc(l: ^Lexer) -> LefToken {
 			if ch == '\\' && l.idx+1 < len(l.src) { lexer_advance(l) }
 			lexer_advance(l)
 		}
-	case lef_is_digit(c) || c == '.' || c == '-' || c == '+':
+	case lexer_is_digit(c) || c == '.' || c == '-' || c == '+':
 		t.kind = .Number
 		if c == '-' || c == '+' { lexer_advance(l) }
 		start := l.idx
-		for lef_is_digit(lexer_peek(l)) { lexer_advance(l) }
+		for lexer_is_digit(lexer_peek(l)) { lexer_advance(l) }
 		digits := l.idx - start
 		if lexer_peek(l) == '.' {
 			lexer_advance(l)
-			for lef_is_digit(lexer_peek(l)) { lexer_advance(l); digits += 1 }
+			for lexer_is_digit(lexer_peek(l)) { lexer_advance(l); digits += 1 }
 		}
 		lexer_ensure(l, digits > 0, "Expected decimal number")
 		if lexer_peek(l) == 'e' || lexer_peek(l) == 'E' {
 			lexer_advance(l)
 			if lexer_peek(l) == '+' || lexer_peek(l) == '-' { lexer_advance(l) }
-			lexer_ensure(l, lef_is_digit(lexer_peek(l)), "Expected decimal exponent")
-			for lef_is_digit(lexer_peek(l)) { lexer_advance(l) }
+			lexer_ensure(l, lexer_is_digit(lexer_peek(l)), "Expected decimal exponent")
+			for lexer_is_digit(lexer_peek(l)) { lexer_advance(l) }
 		}
 	case c == ';': t.kind = .Semicolon; lexer_advance(l)
 	case c == '(': t.kind = .LParen; lexer_advance(l)
@@ -796,7 +794,7 @@ lef_set_config_divider_char :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 lef_set_config_version :: #force_inline proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	version := lef_expect(l, .Number)
 	lef_ensure(l, len(version) >= 3 && version[1] == '.', "Expected major.minor version")
-	for i in 2 ..< len(version) { lef_ensure(l, lef_is_digit(version[i]), "Invalid minor version") }
+	for i in 2 ..< len(version) { lef_ensure(l, lexer_is_digit(version[i]), "Invalid minor version") }
 	switch version[0] {
 	case '5': lef_database.version = .LEF_57 if version == "5.7" else .LEF_58
 	case '6': lef_database.version = .LEF_60 // TODO(rahul) : Handle minor versions

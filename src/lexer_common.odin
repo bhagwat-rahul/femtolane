@@ -50,6 +50,8 @@ lexer_init_ident_tables :: proc "contextless" () {
 
 lexer_peek :: #force_inline proc(l: ^Lexer, offset: int = 0) -> byte { return l.src[l.idx + offset] if l.idx + offset < len(l.src) else 0 }
 
+lexer_is_digit :: #force_inline proc(c: byte) -> bool { return '0' <= c && c <= '9' }
+
 lexer_advance :: #force_inline proc(l: ^Lexer, advance_by: int = 1) {
 	lexer_ensure(l = l, condition = l.idx + advance_by <= len(l.src), err_msg = "Unexpected EOF")
 	for _ in 0 ..< advance_by { if l.src[l.idx] == NEWLINE { l.newlines += 1 } }
