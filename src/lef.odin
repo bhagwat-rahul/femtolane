@@ -34,11 +34,13 @@
 
 package main
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:reflect"
 import "core:strconv"
+import "core:strings"
 import "file_picker"
 
 LEF_COMMENT :: '#'
@@ -584,10 +586,12 @@ lef_read_file_into_database :: proc(filepath: string = "", allocator: mem.Alloca
 	}
 	ensure(len(resolved_lef_path) > 0, "Program terminated as you did not select a liberty file")
 
-	data, err := os.read_entire_file_from_path(resolved_lef_path, allocator)
+	heap := runtime.heap_allocator()
+	data, err := os.read_entire_file_from_path(resolved_lef_path, heap)
 	ensure(err == nil, fmt.tprint("Lef File Read Error:", err))
+	defer delete(data, heap)
 
-	l := LefCursor{lexer = Lexer{src = data, filepath = resolved_lef_path}}
+	l := LefCursor{lexer = Lexer{src = data, filepath = resolved_lef_path}, db_allocator = allocator}
 	for lef_peek(&l).kind != .EOF {
 		lef_handle_statement(&l, lef_database, allocator)
 	}
@@ -601,6 +605,7 @@ LefToken :: struct {
 }
 LefCursor :: struct {
 	lexer:     Lexer,
+	db_allocator: mem.Allocator, // Token text borrows the input; only stored strings are cloned here.
 	token:     LefToken,
 	has_token: bool,
 }
@@ -672,11 +677,13 @@ lef_expect :: #force_inline proc(l: ^LefCursor, kind: LefTokenKind, keyword := t
 }
 
 lef_name :: #force_inline proc(l: ^LefCursor) -> string { return lef_expect(l, .Ident, keyword = false) }
+lef_owned_name :: #force_inline proc(l: ^LefCursor) -> string { return strings.clone(lef_name(l), l.db_allocator) }
 
 lef_layer_ref :: proc(l: ^LefCursor, db: ^LefDatabase, allow_unresolved := false) -> LefLayerIndex {
 	name := lef_name(l)
 	id, found := db.layer_ids[name]
 	if !found && allow_unresolved {
+		name = strings.clone(name, l.db_allocator)
 		id = LefLayerIndex(len(db.layers))
 		db.layer_ids[name] = id
 		append(&db.layers, LefLayer{name = name})
@@ -782,7 +789,7 @@ lef_set_config_property_definitions :: proc(l: ^LefCursor, lef_database: ^LefDat
 		value, ok := reflect.enum_from_name(LefPropertyDefinitionObjectType, object_type)
 		lef_ensure(l, ok, "Unknown property definition object type")
 		prop_def.object_type = value
-		prop_def.property_name = lef_name(l)
+		prop_def.property_name = lef_owned_name(l)
 		property_type := lef_expect(l, .Ident)
 		switch property_type {
 		case "INTEGER": prop_def.property_type = int{}
@@ -791,7 +798,7 @@ lef_set_config_property_definitions :: proc(l: ^LefCursor, lef_database: ^LefDat
 		case: lef_panic(l, "Unknown property definition property type")
 		}
 		kind := lef_peek(l).kind
-		if kind == .Ident || kind == .Quoted || kind == .Number { prop_def.value = lef_expect(l, kind) }
+		if kind == .Ident || kind == .Quoted || kind == .Number { prop_def.value = strings.clone(lef_expect(l, kind), l.db_allocator) }
 		lef_consume_statement_end(l)
 		append(&lef_database.property_definitions, prop_def)
 	}
@@ -861,7 +868,7 @@ lef_set_config_use_min_spacing :: proc(l: ^LefCursor, lef_database: ^LefDatabase
 // END mySite
 lef_create_macro_placement_site :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	created_site := LefPlacementSite {
-		site_name = LefPlacementSiteName(lef_name(l)),
+		site_name = LefPlacementSiteName(lef_owned_name(l)),
 	}
 	placement_loop: for {
 		placement_keyword := lef_expect(l, .Ident)
@@ -885,7 +892,7 @@ lef_create_macro_placement_site :: proc(l: ^LefCursor, lef_database: ^LefDatabas
 					created_site.symmetry |= sym_type_enum
 				}
 		case "ROWPATTERN": for i := 0; i <= 15 && lef_peek(l).kind != .Semicolon; i += 1 {
-					previous_site_name := LefPlacementSiteName(lef_name(l))
+					previous_site_name := LefPlacementSiteName(lef_owned_name(l))
 					site_orient_str := lef_expect(l, .Ident)
 					previous_site_orient, ok := reflect.enum_from_name(LefPlacementSiteOrient, site_orient_str)
 					if !ok { lef_panic(l, fmt.tprint("Unknown site orient", site_orient_str)) }
@@ -910,7 +917,7 @@ lef_create_macro_placement_site :: proc(l: ^LefCursor, lef_database: ^LefDatabas
 lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: mem.Allocator) {
 	/* Scan macro name and other things within MACRO section and create / append to dynamic macro array */
 	macro := LefMacro {
-		name        = lef_name(l),
+		name        = lef_owned_name(l),
 		class       = .CORE, // default class
 		fixed_mask  = false, // default
 		pins        = make([dynamic]LefMacroPin, allocator),
@@ -949,10 +956,10 @@ lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: m
 			for site, i in lef_database.placement_sites { if placement_site_name == site.site_name { macro.site = i; break } }
 			if macro.site < 0 {
 				macro.site = len(lef_database.placement_sites)
-				append(&lef_database.placement_sites, LefPlacementSite{site_name = placement_site_name, unresolved = true})
+				append(&lef_database.placement_sites, LefPlacementSite{site_name = LefPlacementSiteName(strings.clone(string(placement_site_name), l.db_allocator)), unresolved = true})
 			}
 		case "FOREIGN":
-			macro.foreign_cell.name = lef_name(l)
+			macro.foreign_cell.name = lef_owned_name(l)
 			if lef_peek(l).kind != .Semicolon {
 				macro.foreign_cell.points[0] = lef_scan_distance(l, lef_database)
 				macro.foreign_cell.points[1] = lef_scan_distance(l, lef_database)
@@ -983,7 +990,7 @@ lef_create_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, allocator: m
 
 lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^LefMacro) {
 	pin := LefMacroPin {
-		name  = lef_name(l),
+		name  = lef_owned_name(l),
 		ports = {first = len(lef_database.ports)},
 		antenna_areas = {first = len(lef_database.pin_antenna_areas)},
 	}
@@ -1000,7 +1007,7 @@ lef_add_pin_to_macro :: proc(l: ^LefCursor, lef_database: ^LefDatabase, macro: ^
 			shape, ok := reflect.enum_from_name(type_of(pin.shape), lef_expect(l, .Ident))
 			lef_ensure(l, ok, "Expected ABUTMENT, RING or FEEDTHRU")
 			pin.shape = shape
-		case "NETEXPR": pin.net_expr = lef_expect(l, .Quoted)
+		case "NETEXPR": pin.net_expr = strings.clone(lef_expect(l, .Quoted), l.db_allocator)
 		case "ANTENNAMODEL": model = lef_read_oxide(l)
 		case "ANTENNAGATEAREA", "ANTENNADIFFAREA", "ANTENNAPARTIALCUTAREA", "ANTENNAPARTIALMETALAREA", "ANTENNAPARTIALMETALSIDEAREA", "ANTENNAMAXAREACAR", "ANTENNAMAXCUTCAR", "ANTENNAMAXSIDEAREACAR":
 			entry := LefPinAntennaArea{model = .All, layer = -1}
@@ -1086,7 +1093,7 @@ lef_read_shape :: proc(l: ^LefCursor, db: ^LefDatabase, layer: LefLayerIndex, ke
 lef_create_layer :: proc(l: ^LefCursor, lef_database: ^LefDatabase, lef_allocator: mem.Allocator) {
 	context.allocator = lef_allocator // all nested rule lists live with the database
 	new_layer: LefLayer
-	new_layer.name = lef_name(l)
+	new_layer.name = lef_owned_name(l)
 	lef_ensure(l = l, condition = lef_expect(l, .Ident) == "TYPE", err_msg = "Layer type not defined right after LAYER keyword")
 	layer_type := lef_expect(l, .Ident)
 	switch layer_type {
@@ -1245,7 +1252,7 @@ lef_create_layer :: proc(l: ^LefCursor, lef_database: ^LefDatabase, lef_allocato
 
 lef_create_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase) {
 	via := LefVia{shapes = {first = len(lef_database.via_shapes)}}
-	via.name = lef_name(l)
+	via.name = lef_owned_name(l)
 	via_property := lef_expect(l, .Ident)
 	if via_property == "DEFAULT" {
 		via.default = true
@@ -1278,7 +1285,7 @@ lef_add_layers_to_via :: proc(l: ^LefCursor, lef_database: ^LefDatabase, via: ^L
 
 // LEF 6.0, Via Rule Generate: two enclosure layers, then the cut rectangle and pitch.
 lef_create_viarule :: proc(l: ^LefCursor, db: ^LefDatabase) {
-	rule := LefViaRule{name = lef_name(l), generate = true}
+	rule := LefViaRule{name = lef_owned_name(l), generate = true}
 	lef_ensure(l, lef_expect(l, .Ident) == "GENERATE", "Expected VIARULE GENERATE")
 	keyword := lef_expect(l, .Ident)
 	if keyword == "DEFAULT" { rule.default = true; keyword = lef_expect(l, .Ident) }
@@ -1323,7 +1330,7 @@ lef_create_viarule :: proc(l: ^LefCursor, db: ^LefDatabase) {
 
 lef_read_ndr :: proc(l: ^LefCursor, db: ^LefDatabase, a: mem.Allocator) {
 	context.allocator = a
-	r := LefNonDefaultRule{name = lef_name(l)}
+	r := LefNonDefaultRule{name = lef_owned_name(l)}
 	for {
 		switch lef_expect(l, .Ident) {
 		case "LAYER":
@@ -1333,7 +1340,7 @@ lef_read_ndr :: proc(l: ^LefCursor, db: ^LefDatabase, a: mem.Allocator) {
 			lef_consume_statement_end(l)
 			lef_ensure(l, lef_expect(l, .Ident) == "END", "Expected END layerName")
 			lef_consume_section_end(l, db.layers[id].name)
-		case "USEVIARULE": append(&r.use_via_rules, lef_name(l)); lef_consume_statement_end(l)
+		case "USEVIARULE": append(&r.use_via_rules, lef_owned_name(l)); lef_consume_statement_end(l)
 		case "END": lef_consume_section_end(l, r.name); append(&db.non_default_rules, r); return
 		case: lef_panic(l, "Unsupported NONDEFAULTRULE clause")
 		}
@@ -1366,7 +1373,7 @@ lef_read_properties :: proc(l: ^LefCursor, db: ^LefDatabase, owner: LefPropertyD
 		case string:
 			kind := lef_peek(l).kind
 			lef_ensure(l, kind == .Quoted || kind == .Ident, "Expected string property value")
-			p.value = lef_expect(l, kind, keyword = false)
+			p.value = strings.clone(lef_expect(l, kind, keyword = false), l.db_allocator)
 		}
 		append(dest, p)
 		if lef_peek(l).kind == .Semicolon { break }
