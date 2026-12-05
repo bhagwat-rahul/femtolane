@@ -12,6 +12,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "file_picker"
 
 // IDs for fast lookup
@@ -143,15 +144,6 @@ lex_gate_level_netlist_and_create_hypergraph :: proc(
 		}
 	}
 
-	total_ports := 0
-	for instance in hgr.instances { total_ports += len(instance.ports) }
-	fmt.printfln(
-		"Lexing successful!\nCells = %d\nInstances = %d\nPorts = %d\nNets = %d",
-		len(hgr.cells),
-		len(hgr.instances),
-		total_ports,
-		len(hgr.nets),
-	)
 	return hgr
 }
 
@@ -250,6 +242,7 @@ handle_net_creation :: proc(ident: string, hgr: ^NetlistHyperGraph, l: ^Lexer, a
 			net_name := name if (msb == 0 && lsb == 0) else fmt.tprintf("%s[%d]", name, i)
 			net := hgr.net_hash_map[net_name]
 			if net == nil {
+				if msb != 0 || lsb != 0 { net_name = strings.clone(net_name, arena_alloc) }
 				create_net(
 					hgr = hgr,
 					arena_alloc = arena_alloc,
@@ -333,7 +326,8 @@ handle_instantiation :: proc(parent_cell_name: string, hgr: ^NetlistHyperGraph, 
 				port_conn_name = lexer_scan_ident(l)
 			}
 			lexer_skip_newlines_and_whitespaces(l)
-			if lexer_peek(l) == L_SQUARE_BRACKET {
+			indexed := lexer_peek(l) == L_SQUARE_BRACKET
+			if indexed {
 				lexer_advance(l)
 				idx := 0
 				for lexer_peek(l) != R_SQUARE_BRACKET {
@@ -348,6 +342,7 @@ handle_instantiation :: proc(parent_cell_name: string, hgr: ^NetlistHyperGraph, 
 			lexer_advance(l)
 			net := hgr.net_hash_map[port_conn_name]
 			if net == nil {
+				if indexed { port_conn_name = strings.clone(port_conn_name, arena_alloc) }
 				net = create_net(
 					hgr = hgr,
 					arena_alloc = arena_alloc,
@@ -394,6 +389,7 @@ create_instance :: proc(hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator, ins
 create_cell :: proc(hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator, cell_val: Cell) -> ^Cell {
 	cell := new(Cell, arena_alloc)
 	cell^ = cell_val
+	cell.children_ports.allocator = arena_alloc
 	cell.id = CellID(len(hgr.cells))
 	hgr.cell_hash_map[cell.name] = cell
 	append(&hgr.cells, cell)

@@ -1,16 +1,60 @@
 package main
 
+import "core:fmt"
 import "core:mem"
+import "core:os"
+import "core:strings"
 
-// Commands that this tool can take / via gui or cli (some might just be thin wrappers around existing db funcs to keep api clean)
-
-// TODO(rahul): add stuff to same hgr, or maintain a relationship
-command_read_gate_netlist_to_hypergraph :: #force_inline proc(hdl_filepaths: []string, allocator: mem.Allocator) {
-	for path in hdl_filepaths { lex_gate_level_netlist_and_create_hypergraph(path, allocator) }
+// The caller owns the arena and keeps it alive as long as the session.
+CommandSession :: struct {
+	db: CoreDatabase,
+	allocator: mem.Allocator,
+	lef_loaded: bool,
 }
 
-command_read_liberty_into_db :: #force_inline proc(liberty_filepaths: []string, allocator: mem.Allocator) {
-	for path in liberty_filepaths { liberty_read_file(path, allocator) }
+Command :: struct {
+	name, description: string,
+	multiple_paths: bool,
+	run: proc(s: ^CommandSession, paths: []string) -> string,
+}
+
+COMMANDS :: [?]Command{
+	{"read-lef", "Load one ordered technology + cell LEF stack.", true, command_read_lef},
+	{"read-liberty", "Append Liberty libraries (.lib or .lib.gz).", true, command_read_liberty},
+	{"read-netlist", "Load one gate-level Verilog netlist.", false, command_read_netlist},
+}
+
+// Empty string on success; formatted diagnostics use context.temp_allocator.
+command_execute :: proc(s: ^CommandSession, name: string, paths: []string) -> string {
+	for cmd in COMMANDS {
+		if cmd.name != name { continue }
+		if len(paths) == 0 { return fmt.tprintf("%s requires a file path", name) }
+		if !cmd.multiple_paths && len(paths) != 1 { return fmt.tprintf("%s accepts exactly one file", name) }
+		for path in paths {
+			if path == "" || !os.is_file(path) { return fmt.tprintf("%s: not a file: %q", name, path) }
+		}
+		return cmd.run(s, paths)
+	}
+	return fmt.tprintf("unknown command: %q", name)
+}
+
+command_read_lef :: proc(s: ^CommandSession, paths: []string) -> string {
+	if s.lef_loaded { return "LEF stack already loaded; supply all LEF files in one command" }
+	s.db.lef_data = lef_read_files(paths, s.allocator)
+	s.lef_loaded = true
+	return ""
+}
+
+command_read_liberty :: proc(s: ^CommandSession, paths: []string) -> string {
+	s.db.liberty_data.allocator = s.allocator
+	for path in paths { append(&s.db.liberty_data, liberty_read_file(path, s.allocator)) }
+	return ""
+}
+
+command_read_netlist :: proc(s: ^CommandSession, paths: []string) -> string {
+	if s.db.netlist_data.filepath != "" { return "netlist already loaded in this session" }
+	s.db.netlist_data = {filepath = strings.clone(paths[0], s.allocator), hypergraph = lex_gate_level_netlist_and_create_hypergraph(paths[0], s.allocator)}
+	return ""
 }
 
 command_write_netlist_hypergraph_to_json_file :: #force_inline proc(

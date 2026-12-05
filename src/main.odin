@@ -1,4 +1,3 @@
-// Main entry-point
 package main
 
 import "core:fmt"
@@ -7,7 +6,10 @@ import "core:mem/virtual"
 import "core:os"
 
 main :: proc() {
+	if code := run_cli(os.args[1:]); code != 0 { os.exit(code) }
+}
 
+run_cli :: proc(args: []string) -> int {
 	when ODIN_DEBUG {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
@@ -22,31 +24,31 @@ main :: proc() {
 			mem.tracking_allocator_destroy(&track)
 		}
 	}
-
 	defer free_all(context.temp_allocator)
-
-	core_db_arena: virtual.Arena
-	ensure(virtual.arena_init_growing(&core_db_arena) == nil, "Error init'ing lex_graph_arena")
-	core_db_allocator := virtual.arena_allocator(&core_db_arena)
-	defer virtual.arena_destroy(&core_db_arena)
-
-	args := os.args
-	rtl_filepath, liberty_filepath, lef_filepath, yosys_synthesis_tcl_filepath, top_module, techlef_filepath: string
-	if len(args) > 1 && args[1] == "lexgraph" {
-		rtl_filepath = args[2] if len(args) >= 3 else ""
-		yosys_synthesis_tcl_filepath = args[3] if len(args) >= 4 else ""
-		top_module = args[4] if len(args) >= 5 else ""
-		liberty_filepath = args[5] if len(args) >= 6 else ""
-		techlef_filepath = args[6] if len(args) >= 7 else ""
-		lef_filepath = args[7] if len(args) >= 8 else ""
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "help" || args[0] == "-h")) {
+		fmt.println("Usage: femtolane COMMAND FILE... [--then COMMAND FILE...]\nCommands:")
+		for cmd in COMMANDS {
+			fmt.printfln("  %s %s\t%s", cmd.name, "FILE..." if cmd.multiple_paths else "FILE", cmd.description)
+		}
+		return 0
 	}
-
-	final := run_flow(
-		{
-			"/Users/rahulbhagwat/Documents/git/personal/fromthetransistor-rahul/section-3/riscv/common/",
-			"/Users/rahulbhagwat/Documents/git/personal/fromthetransistor-rahul/section-3/riscv/src/",
-			"/Users/rahulbhagwat/Documents/git/work/tinyeda/femtolane/.references/test-data/gt2n",
-		},
-		"riscv",
-	)
+	arena: virtual.Arena
+	ensure(virtual.arena_init_growing(&arena) == nil, "Cannot initialize session arena")
+	defer virtual.arena_destroy(&arena)
+	session := CommandSession{allocator = virtual.arena_allocator(&arena)}
+	start := 0
+	for {
+		end := start
+		for end < len(args) && args[end] != "--then" { end += 1 }
+		if end == start { fmt.eprintln("expected a command before or after --then"); return 2 }
+		if err := command_execute(&session, args[start], args[start+1:end]); err != "" {
+			fmt.eprintln(err)
+			return 2
+		}
+		if end == len(args) { break }
+		start = end + 1
+	}
+	g := &session.db.netlist_data.hypergraph
+	fmt.printfln("LEF macros: %d, Liberty libraries: %d, instances: %d, nets: %d", len(session.db.lef_data.macros), len(session.db.liberty_data), len(g.instances), len(g.nets))
+	return 0
 }

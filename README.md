@@ -24,6 +24,18 @@ We will ship binaries for all major operating systems (windows, linux/unix based
 - On Linux, you need to explicitly pass a linker flag for dbus like `--extra-linker-flags:"-ldbus-1"` since that is what we use to show native file dialogs. (eg. `odin run src --extra-linker-flags:"-ldbus-1"` / `odin build src --extra-linker-flags:"-ldbus-1"`)
 - It may also be good to compile it as position independent code by passing `-reloc-mode:pic`, this will allow it run on Android/iOS and some other platforms.
 
+### CLI and in-process commands
+
+`odin run src -- --help` lists the registered operations. Each invocation starts an empty session. Use `--then` to run several commands against the same database:
+
+```sh
+odin run src -- read-lef tech.tlef cells.lef --then read-liberty typical.lib.gz --then read-netlist top.v
+```
+
+Supply technology LEF before cell LEF. A session accepts one LEF stack, one mapped netlist, and any number of Liberty libraries. The CLI prints the resulting database counts and exits; it does not save a project or run synthesis.
+
+Odin callers can enumerate `COMMANDS` and call `command_execute(&session, name, paths)` directly. Initialize `CommandSession.allocator` with a caller-owned arena; `session.db` remains valid until that arena is destroyed. Command validation returns a diagnostic string (empty on success). The underlying parsers can still panic on malformed input; this is a local API, not a network service.
+
 ## Codebase Naming / Styling Conventions
 
 1. Constants are all caps with `_` for spaces like `EXAMPLE_CONSTANT`

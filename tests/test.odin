@@ -18,6 +18,19 @@ test_create_arena_allocator :: #force_inline proc(arena: ^virtual.Arena) -> mem.
 }
 
 @(test)
+test_command_session :: proc(_: ^testing.T) {
+	arena: virtual.Arena
+	s := main.CommandSession{allocator = test_create_arena_allocator(&arena)}
+	defer virtual.arena_destroy(&arena)
+	assert(main.command_execute(&s, "read-liberty", {LIBERTY_FILEPATH, ""}) != "")
+	assert(len(s.db.liberty_data) == 0)
+	assert(main.command_execute(&s, "read-liberty", {LIBERTY_FILEPATH}) == "")
+	assert(main.command_execute(&s, "read-lef", {TECHLEF_FILEPATH, LEF_FILEPATH}) == "")
+	assert(main.command_execute(&s, "read-lef", {TECHLEF_FILEPATH}) != "")
+	assert(len(s.db.liberty_data[0].cells) == 72 && len(s.db.lef_data.macros) == 72)
+}
+
+@(test)
 test_liberty_cell_creation :: proc(_: ^testing.T) {
 	liberty_cell_creation_arena: virtual.Arena
 	liberty_cell_creation_allocator := test_create_arena_allocator(&liberty_cell_creation_arena)
