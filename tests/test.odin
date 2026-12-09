@@ -1,11 +1,9 @@
 package tests
 
 import main "../src"
-import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
-import "core:strings"
 import "core:testing"
 
 PDK_ROOT :: "/Users/rahulbhagwat/.ciel/ciel/sky130/versions/7b70722e33c03fcb5dabcf4d479fb0822d9251c9/sky130A"
@@ -25,11 +23,7 @@ test_liberty_cell_creation :: proc(_: ^testing.T) {
 	liberty_cell_creation_allocator := test_create_arena_allocator(&liberty_cell_creation_arena)
 	defer virtual.arena_destroy(&liberty_cell_creation_arena)
 	libraries := make([dynamic]main.LibertyLibrary, liberty_cell_creation_allocator)
-	library := main.liberty_read_file(
-		LIBERTY_FILEPATH,
-		liberty_cell_creation_allocator,
-		process_corner = main.LibertyProcessCorner("tt"),
-	)
+	library := main.liberty_read_file(LIBERTY_FILEPATH, liberty_cell_creation_allocator, process_corner = main.LibertyProcessCorner("tt"))
 	append(&libraries, library)
 
 	assert(len(libraries) == 1)
@@ -48,7 +42,7 @@ test_liberty_cell_creation :: proc(_: ^testing.T) {
 	id := pins[4].arcs.first
 	arc := library.nldm.arcs[id]
 	assert(pins[4].arcs.count == 2 && pins[arc.from_pin].name == "A" && arc.to_pin == 4 && arc.sense == .positive_unate)
-	assert(pins[arc.from_pin].has_capacitance && abs(pins[arc.from_pin].capacitance_ff-0.3149) < 1e-9)
+	assert(pins[arc.from_pin].has_capacitance && abs(pins[arc.from_pin].capacitance_ff - 0.3149) < 1e-9)
 	delay, slew, ok := main.liberty_arc_delay_slew(&library.nldm, id, .Rise, 2, 1)
 	assert(ok && delay == 13.77 && slew == 6.183)
 }
@@ -243,10 +237,13 @@ when ASAP7_LEF_DIR != "" {
 @(test)
 test_sv_token_stream :: proc(_: ^testing.T) {
 	source := "`resetall /*a*//*b*/wire/\\escaped.name // eof"
-	l := main.Lexer{src = transmute([]byte)source}
-	expected := [?]struct { kind: main.SVTokenKind, text: string }{
-		{.Directive, "`resetall"}, {.Ident, "wire"}, {.Symbol, "/"}, {.Escaped_Ident, "\\escaped.name"}, {.EOF, ""}, {.EOF, ""},
+	l := main.Lexer {
+		src = transmute([]byte)source,
 	}
+	expected := [?]struct {
+		kind: main.SVTokenKind,
+		text: string,
+	}{{.Directive, "`resetall"}, {.Ident, "wire"}, {.Symbol, "/"}, {.Escaped_Ident, "\\escaped.name"}, {.EOF, ""}, {.EOF, ""}}
 	for want in expected {
 		t := main.sv_next_token(&l)
 		assert(t.kind == want.kind && string(l.src[t.start:t.end]) == want.text)
