@@ -36,6 +36,19 @@ Supply technology LEF before cell LEF. A session accepts one LEF stack, one mapp
 
 Odin callers can enumerate `COMMANDS` and call `command_execute(&session, name, paths)` directly. Initialize `CommandSession.allocator` with a caller-owned arena; `session.db` remains valid until that arena is destroyed. Command validation returns a diagnostic string (empty on success). The underlying parsers can still panic on malformed input; this is a local API, not a network service.
 
+### Experimental SystemVerilog frontend
+
+`sv_parse_module` pulls one module from an `SVPreprocessor`. `sv_elaborate` resolves its names and annotates the syntax rows with evaluation widths and signs. `sv_lower_words` emits word operations and a signal-to-driver table. The syntax and elaboration borrow the compilation-unit arena; lowering takes a destination arena. This is separate from `read-netlist` and does not synthesize gates.
+
+| IEEE 1800-2023 construct | Parsed / elaborated / lowered subset | Behavior checked |
+|---|---|---|
+| §23.2 ANSI ports, §7.4 packed dimensions | One module, input/output, inherited port shape, one constant nonnegative decimal range | Scalar and vector ports; mixed signed/unsigned operands |
+| §10.3 continuous assignments | One declared signal per target; `wire w = expr` and `assign w = expr`; one driver | Inputs to outputs, including width extension and truncation |
+| §§11.3–11.8 expressions | Names, nonnegative signed 32-bit decimal constants, parentheses, binary `+ - & ^ \| << >> >>>` | Carry loss versus widening; arithmetic versus logical shift; self-determined shift count. Known bits only, not X/Z simulation |
+| §23 parameterized instances, §27 generate, §§9–12 procedural RTL | Not implemented | — |
+
+To measure acceptance, run `odin run tools/svbench -o:speed -- FILES...`. The default tries each file as an independent unit; `--unit` groups an ordered file list, `-Idir` adds an include path, and `--tokens` drains only the preprocessor. For example, use `.references/sv-tests/tests/chapter-10/*.sv` as the file list. Timings cover successful units only, including file reads. Raw acceptance counts include negative and simulation-only fixtures: they are not a conformance score.
+
 ## Codebase Naming / Styling Conventions
 
 1. Constants are all caps with `_` for spaces like `EXAMPLE_CONSTANT`

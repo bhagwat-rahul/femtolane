@@ -308,3 +308,55 @@ test_sv_compilation_unit :: proc(_: ^testing.T) {
 	assert(bad.kind == .Invalid && main.sv_text(&fresh, bad) == "`BAD" && strings.contains(fresh.error, "unknown macro"))
 	assert(main.sv_next_token(&fresh) == bad)
 }
+
+// IEEE 1800-2023 §11.6.2, plus signed operands and a self-determined shift distance.
+SV_AVG :: `module avg(input wire [3:0] a, b, input wire signed [3:0] s,
+                     output wire [3:0] narrow, output wire [4:0] wide, arith, mixed, distval, output wire [0:1] low);
+  assign narrow = (a + b) >> 1;
+  assign wide = a + b >> 1;
+  assign arith = s >>> 1;
+  assign mixed = s + b;
+  assign distval = a >> (a + b);
+  assign low = a;
+endmodule`
+
+@(test)
+test_sv_word_assignments :: proc(_: ^testing.T) {
+	arena: virtual.Arena
+	a := test_create_arena_allocator(&arena)
+	defer virtual.arena_destroy(&arena)
+	dir, err := os.make_directory_temp("", "sv-words", a); assert(err == nil)
+	defer os.remove_all(dir)
+	path, _ := os.join_path({dir, "avg.sv"}, a)
+	assert(os.write_entire_file_from_bytes(path, transmute([]byte)string(SV_AVG)) == nil)
+	pp := main.SVPreprocessor{files = {path}, arena = a}
+	m, parsed := main.sv_parse_module(&pp); assert(parsed, pp.error)
+	el, resolved := main.sv_elaborate(&pp, &m); assert(resolved, pp.error)
+	ir := main.sv_lower_words(&m, el, a)
+	values := make([]u64, len(ir.words), a)
+	for x in u64(0)..<16 { for y in u64(0)..<16 {
+		inputs := [3]u64{x, y, x}
+		for w, i in ir.words {
+			v: u64
+			switch w.op {
+			case .Read: v = inputs[w.a]
+			case .Const: v = u64(w.a)
+			case .Truncate, .ZeroExtend: v = values[w.a]
+			case .SignExtend, .Ashr:
+				shift := 64-ir.words[w.a].width
+				signed := i64(values[w.a] << shift) >> shift
+				if w.op == .Ashr { signed >>= values[w.b] }; v = u64(signed)
+			case .Add: v = values[w.a]+values[w.b]
+			case .Sub: v = values[w.a]-values[w.b]
+			case .And: v = values[w.a]&values[w.b]
+			case .Or: v = values[w.a]|values[w.b]
+			case .Xor: v = values[w.a]~values[w.b]
+			case .Shl: v = values[w.a]<<values[w.b]
+			case .Shr: v = values[w.a]>>values[w.b]
+			}
+			values[i] = v & ((u64(1)<<w.width)-1)
+		}
+		want := [?]u64{((x+y)%16)/2, (x+y)/2, x/2 + (24 if x>=8 else 0), x+y, x >> ((x+y)%16), x%4}
+		for w, i in want { assert(values[ir.drivers[i+3]] == w) }
+	} }
+}

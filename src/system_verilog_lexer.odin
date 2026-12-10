@@ -7,18 +7,6 @@ import "core:mem"
 import "core:os"
 import "core:strings"
 
-SystemVerilogDatabase :: struct {
-	current_module: ^SVModule,
-	modules:        [dynamic]SVModule,
-	timescale:      SVTimeScales,
-}
-SVTimeScales :: enum {}
-SVModule :: struct {
-	name:       string,
-	interfaces: [dynamic]SVInterface,
-}
-SVInterface :: struct {}
-
 SVTokenKind :: enum u8 {
 	EOF,
 	Invalid,
