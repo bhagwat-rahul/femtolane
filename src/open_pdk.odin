@@ -51,3 +51,9 @@ openpdk_load :: proc() {
 	ensure(err == nil, fmt.tprintf("Error reading libs.ref: %v", err))
 	for dir in reflibs { defer delete(dir.fullpath, context.temp_allocator) }
 }
+
+// All these are within libs.ref in pdk root
+openpdk_read_liberty :: proc() {  }
+openpdk_read_lef :: proc() {  }
+openpdk_read_verilog :: proc() {  }
+openpdk_read_gds :: proc() {  }
