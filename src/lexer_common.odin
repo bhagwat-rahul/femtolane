@@ -96,7 +96,9 @@ lexer_scan_ident :: #force_inline proc(l: ^Lexer) -> string {
 	} else {
 		lexer_ensure(l, lexer_is_ident_start(lexer_peek(l)), "Invalid identifier start")
 		start = l.idx
-		for lexer_is_ident_char(lexer_peek(l)) { lexer_advance(l) }
+		i := start + 1
+		for i < len(l.src) && lexer_is_ident_char(l.src[i]) { i += 1 }
+		l.idx = i
 	}
 	return string(l.src[start:l.idx])
 }
