@@ -148,7 +148,11 @@ sv_raw_token :: proc(f: ^SVFrame, replacement := false) -> SVToken {
 			case '%': kind = .PercentEq if sv_take(l, '=') else .Percent
 			case ':':
 				kind = .Colon
-				switch n {case ':': kind = .Scope; case '=': kind = .ColonEq; case '/': kind = .ColonSlash}
+				switch n {
+				case ':': kind = .Scope
+				case '=': kind = .ColonEq
+				case '/': kind = .ColonSlash
+				}
 				if kind != .Colon { l.idx += 1 }
 			case '#':
 				kind = .DoubleHash if sv_take(l, '#') else .Hash
@@ -157,7 +161,11 @@ sv_raw_token :: proc(f: ^SVFrame, replacement := false) -> SVToken {
 				}
 			case '+':
 				kind = .Plus
-				switch n {case '+': kind = .Inc; case '=': kind = .PlusEq; case ':': kind = .PlusColon}
+				switch n {
+				case '+': kind = .Inc
+				case '=': kind = .PlusEq
+				case ':': kind = .PlusColon
+				}
 				if kind != .Plus { l.idx += 1 }
 			case '-':
 				kind = .Minus
@@ -169,7 +177,11 @@ sv_raw_token :: proc(f: ^SVFrame, replacement := false) -> SVToken {
 				}
 			case '*':
 				kind = .Star
-				switch n {case '*': kind = .Power; case '=': kind = .StarEq; case '>': kind = .StarArrow}
+				switch n {
+				case '*': kind = .Power
+				case '=': kind = .StarEq
+				case '>': kind = .StarArrow
+				}
 				if kind != .Star { l.idx += 1 }
 			case '=', '!':
 				kind = .Assign if c == '=' else .Not
@@ -204,7 +216,11 @@ sv_raw_token :: proc(f: ^SVFrame, replacement := false) -> SVToken {
 				else { kind = .XorEq if sv_take(l, '=') else .Xor }
 			case '~':
 				kind = .Tilde
-				switch n {case '&': kind = .Nand; case '|': kind = .Nor; case '^': kind = .Xnor}
+				switch n {
+				case '&': kind = .Nand
+				case '|': kind = .Nor
+				case '^': kind = .Xnor
+				}
 				if kind != .Tilde { l.idx += 1 }
 			}
 		}
