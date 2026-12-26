@@ -5,7 +5,7 @@ package main
 PowerDomain :: struct {
 	name:     string,
 	voltage:  f64, // maybe normalise? probably not required though cz only some power domains
-	elements: []Instance, // instances that belong to this power domain, this may not have to ref instance from gl netlist?
+	elements: []InstanceID,
 	supply:   ^PowerSupply, // what power supply this is associated with
 }
 
