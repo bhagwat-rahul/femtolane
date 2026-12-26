@@ -7,6 +7,5 @@ package main
 
 // TODO(rahul): whats the best way to partition something when thinking 3d first?
 partition_3d :: proc(hypergraph: NetlistHyperGraph, partitions: []string) {
-	// partition the graph into logical partitions and try
-	for partition in partitions {  }
+	// TODO: Partition the graph into logical partitions.
 }
