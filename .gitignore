@@ -9,3 +9,6 @@ build/
 
 # MacOS Debug Symbols
 *.dSYM
+
+# Spall profiles
+*.spall
