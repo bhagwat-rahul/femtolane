@@ -11,74 +11,73 @@ package main
 
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
-import "core:strings"
+import "core:strconv"
 import "file_picker"
 
 // IDs for fast lookup
 CellID :: distinct u32
 InstanceID :: distinct u32
-InstancePortID :: distinct u32
-CellPortID :: distinct u32
+PinID :: distinct u32
+CellPinID :: distinct u32
 NetID :: distinct u32
+NetConstant :: enum u8 { None, Zero, One, X, Z }
 
-Cell :: struct {
-	id:             CellID, // for fast lookup
-	name:           string, // human readable name from pdk, or module name if not from PDK
-	pdk_provided:   bool, // was this provided by the pdk or the user, where is this from (not sure if this field is needed but keeping it for now)
-	children_ports: [dynamic]^CellPort,
-	resolved:       bool, // false if we've just seen this get instantiated but don't have module def yet
-	metadata:       map[string]string, // pdk cell metadata; TODO(rahul):dk what this looks like fix type), could also include things like celltype (stdcell, buf, tap, fill, eco etc.)
-} // Metadata about a cell from the given pdk (stdcell lib, other ip, modules etc.)
+CellHashMap :: map[string]CellID
+InstanceHashMap :: map[string]InstanceID
+NetHashMap :: map[string]NetID
 
-CellHashMap :: map[string]^Cell
-InstanceHashMap :: map[string]^Instance
-NetHashMap :: map[string]^Net
-
-Instance :: struct {
-	name:        string, // human readable name for debug
-	id:          InstanceID, // for fast lookup
-	parent_cell: ^Cell, // what cell is this an instance of from stdcells/modules
-	ports:       [dynamic]^InstancePort, // ports belonging to this instance
-} // Instances of cells in the actual design and their metadata
-
-InstancePort :: struct {
-	name:             string, // human readable name for debug
-	id:               InstancePortID, // for fast lookup
-	parent_cell_port: ^CellPort, // this is the cell port this instantiates
-	parent_instance:  ^Instance, // what instance does this port belong to
-	net:              ^Net, // What net does this belong to
-} // A port is something on an instance that wires can connect to
-
-CellPort :: struct {
-	name:        string, // human readable name for debug
-	id:          CellPortID, // for fast lookup
-	parent_cell: ^Cell, // what cell does this port belong to
-} // Define ports of a cell (also use this to check if an instance is connecting to defined legal ports)
-
-NetType :: enum {
-	INTERNAL, // wire
-	MODULE_INPUT, // input
-	MODULE_OUTPUT, // output
-	MODULE_INOUT, // inout
+ModulePort :: struct {
+	name:      string,
+	direction: enum {
+		Input,
+		Output,
+		Inout,
+	},
+	net:       NetID,
 }
 
-Net :: struct {
-	name:        string, // human readable name for debug
-	id:          NetID, // for fast lookup
-	connections: [dynamic]^InstancePort, // ports that this connects
-	net_type:    NetType,
-} // A net(wire) connects many-many ports (thereby connecting the parent instances of those ports)
+// Pins are consecutive within each instance. Only net traversal needs a permutation.
+NetlistConnectivity :: struct {
+	instance_cell:        []CellID,
+	instance_pin_offsets: []u32,
+	pin_instance:         []InstanceID,
+	pin_cell_pin:         []CellPinID,
+	pin_net:              []NetID,
+	net_pin_offsets:      []u32,
+	net_pins:             []PinID,
+}
 
 NetlistHyperGraph :: struct {
-	cells:             [dynamic]^Cell,
-	instances:         [dynamic]^Instance, // all instances in the netlist
-	nets:              [dynamic]^Net, // connections between the instances of the netlist
-
-	// Lookup table helper data (name -> pointer hashmap)
-	cell_hash_map:     CellHashMap,
+	connectivity:      NetlistConnectivity,
+	module_name:       string,
+	ports:             []ModulePort,
+	instance_names:    []string,
+	nets:              []string, // Literal pins have distinct NetIDs but no name.
+	constants:         []NetConstant, // Indexed by final NetID, independent of physical connectivity.
 	instance_hash_map: InstanceHashMap,
 	net_hash_map:      NetHashMap,
+}
+
+NetlistBuilder :: struct {
+	using graph:   NetlistHyperGraph,
+	cell_hash_map: CellHashMap,
+	macros:        []LefMacro,
+	inst_names:    [dynamic]string,
+	cells:         [dynamic]CellID,
+	first_pins:    [dynamic]u32,
+	pin_instances: [dynamic]InstanceID,
+	cell_pins:     [dynamic]CellPinID,
+	pin_nets:      [dynamic]NetID,
+	names:         [dynamic]string,
+	module_ports:  [dynamic]ModulePort,
+	buses:         map[string]struct {
+		first:       NetID,
+		left, right: int,
+	},
+	aliases:       [dynamic][2]NetID,
+	drivers:       [dynamic]struct { net: NetID, value: NetConstant },
 }
 
 KEYWORD_ASSIGN :: "assign"
@@ -94,11 +93,13 @@ KEYWORD_REG :: "reg"
 // use slices instead of allocating a scratch buf and the byte_idx always goes ahead by the amount of bytes we just consumed to identify a token
 // That is what makes this 'single pass' and O(n) where n = len(src_bytes)
 // also use lookup-tables instead of branch heavy code for predictable memacc's
-lex_gate_level_netlist_and_create_hypergraph :: proc(
+netlist_read_gate_netlist_build_hypergraph :: proc(
 	gate_netlist_path: string,
+	macros: []LefMacro,
 	lex_graph_arena_allocator: mem.Allocator,
 ) -> (
 	hgr: NetlistHyperGraph,
+	diagnostic: string,
 ) {
 	resolved_gate_netlist_path := gate_netlist_path
 	if len(resolved_gate_netlist_path) == 0 {
@@ -118,312 +119,435 @@ lex_gate_level_netlist_and_create_hypergraph :: proc(
 		idx      = 0,
 	} // gl netlist data, start from byte 0
 
-	hgr = NetlistHyperGraph {
-		instances         = make([dynamic]^Instance, lex_graph_arena_allocator),
-		nets              = make([dynamic]^Net, lex_graph_arena_allocator),
-		cells             = make([dynamic]^Cell, lex_graph_arena_allocator),
-
-		// scratch data
-		cell_hash_map     = make(CellHashMap, lex_graph_arena_allocator),
-		instance_hash_map = make(InstanceHashMap, lex_graph_arena_allocator),
-		net_hash_map      = make(NetHashMap, lex_graph_arena_allocator),
+	scratch: virtual.Arena
+	ensure(virtual.arena_init_growing(&scratch) == nil)
+	defer virtual.arena_destroy(&scratch)
+	context.allocator = virtual.arena_allocator(&scratch)
+	b := NetlistBuilder {
+		macros        = macros,
+		cell_hash_map = make(CellHashMap, len(macros)),
+	}
+	estimated_count := len(data) / 100
+	estimated_nets := len(data) / 80
+	b.instance_hash_map = make(InstanceHashMap, estimated_count, lex_graph_arena_allocator)
+	b.net_hash_map = make(NetHashMap, estimated_nets, lex_graph_arena_allocator)
+	// These arrays back the returned slices and must outlive the scratch arena.
+	estimated_pins := estimated_count * 4
+	b.inst_names = make([dynamic]string, 0, estimated_count, lex_graph_arena_allocator)
+	b.cells = make([dynamic]CellID, 0, estimated_count, lex_graph_arena_allocator)
+	b.first_pins = make([dynamic]u32, 0, estimated_count + 1, lex_graph_arena_allocator)
+	b.pin_instances = make([dynamic]InstanceID, 0, estimated_pins, lex_graph_arena_allocator)
+	b.cell_pins = make([dynamic]CellPinID, 0, estimated_pins, lex_graph_arena_allocator)
+	b.pin_nets = make([dynamic]NetID, 0, estimated_pins, lex_graph_arena_allocator)
+	b.names = make([dynamic]string, 0, estimated_nets, lex_graph_arena_allocator)
+	b.module_ports = make([dynamic]ModulePort, lex_graph_arena_allocator)
+	seen_pins: map[string]bool
+	for &macro, i in macros {
+		if macro.name in b.cell_hash_map { return {}, fmt.tprintf("Duplicate LEF macro %q", macro.name) }
+		b.cell_hash_map[macro.name] = CellID(i)
+		clear(&seen_pins)
+		for &pin in macro.pins {
+			if pin.name in seen_pins { return {}, fmt.tprintf("Duplicate LEF pin %s.%s", macro.name, pin.name) }
+			seen_pins[pin.name] = true
+		}
 	}
 
 	// NOTE(rahul): this loop never changes idx only handler functions do
 	for l.idx < len(l.src) {
-		idx := l.idx
 		byte := lexer_peek(&l)
 
 		switch byte {
-		case SLASH: netlist_handle_comments(&l)
-		case NEWLINE, NEWLINE_CARRIAGE_RETURN, WHITESPACE, WHITESPACE_TAB: lexer_skip_newlines_and_whitespaces(&l)
-		case LPAREN: check_for_and_handle_attribute(&l) // the only lparen main loop should see is for attributes
-		case: if lexer_is_ident_start(byte) || byte == ESCAPE_SYMBOL {
-					handle_ident(&l, &hgr, lex_graph_arena_allocator)
-				} else { lexer_panic(&l, "Unhandled char") }
+		case SLASH, NEWLINE, NEWLINE_CARRIAGE_RETURN, WHITESPACE, WHITESPACE_TAB:
+			lexer_skip_c_trivia(&l)
+			lexer_ensure(&l, lexer_peek(&l) != SLASH, "Expected a comment")
+		case LPAREN:
+			lexer_ensure(&l, lexer_peek(&l, 1) == ASTERISK, "Invalid attribute")
+			check_for_and_handle_attribute(&l)
+		case: if msg := handle_ident(&l, &b, lex_graph_arena_allocator); msg != "" { return {}, msg }
 		}
 	}
 
-	return hgr
+	return build_hypergraph(&b, lex_graph_arena_allocator)
 }
 
-netlist_handle_comments :: #force_inline proc(l: ^Lexer) {
-	if (lexer_peek(l) == SLASH && lexer_peek(l, 1) == SLASH) {
-		lexer_advance(l, 2)
-		for lexer_peek(l) != NEWLINE && lexer_peek(l) != 0 { lexer_advance(l) }
-		if lexer_peek(l) == NEWLINE { lexer_advance(l) }
-	} else if (lexer_peek(l) == SLASH && lexer_peek(l, 1) == ASTERISK) {
-		lexer_advance(l, 2)
-		for !(lexer_peek(l) == ASTERISK && lexer_peek(l, 1) == SLASH) && lexer_peek(l) != 0 { lexer_advance(l) }
-		lexer_advance(l, 2)
-	} else { lexer_panic(l, "Error in comment skip") }
-}
-
-check_for_and_handle_attribute :: proc(l: ^Lexer) {
-	if lexer_peek(l) == LPAREN && lexer_peek(l, 1) == ASTERISK {
-		attribute_start_idx := l.idx // index of (*
-		for !(lexer_peek(l) == ASTERISK && lexer_peek(l, 1) == RPAREN) && lexer_peek(l) != 0 { lexer_advance(l) }
-		lexer_advance(l, 2)
-		attribute_end_idx := l.idx // index of *)
-		emit_attribute := l.src[attribute_start_idx:attribute_end_idx] // TODO(rahul): map to source lines and handle attributes appropriately
-	} else { lexer_panic(l, "Invalid attribute") }
-}
-
-handle_ident :: proc(l: ^Lexer, hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator) {
+handle_ident :: proc(l: ^Lexer, b: ^NetlistBuilder, arena_alloc: mem.Allocator) -> string {
 	ident := lexer_scan_ident(l)
+	lexer_skip_c_trivia(l)
 	switch ident {
-	case KEYWORD_ASSIGN: handle_assign_statement(l = l, hgr = hgr)
-	case KEYWORD_MODULE: handle_module_statement(l = l, hgr = hgr, arena_alloc = arena_alloc)
-	case KEYWORD_ENDMODULE: handle_endmodule_statement(l = l)
-	case KEYWORD_WIRE, KEYWORD_REG, KEYWORD_INPUT, KEYWORD_OUTPUT, KEYWORD_INOUT:
-		handle_net_creation(l = l, hgr = hgr, ident = ident, arena_alloc = arena_alloc)
-	case: handle_instantiation(l = l, hgr = hgr, parent_cell_name = ident, arena_alloc = arena_alloc) // since nothing else has to be instantiation
+	case KEYWORD_ASSIGN: return handle_assign_statement(l, b)
+	case KEYWORD_MODULE: handle_module_statement(l, b)
+	case KEYWORD_ENDMODULE:
+	case KEYWORD_WIRE, KEYWORD_REG, KEYWORD_INPUT, KEYWORD_OUTPUT, KEYWORD_INOUT: handle_net_creation(l, b, ident, arena_alloc)
+	case: return handle_instantiation(l, b, ident)
 	}
+	return ""
 }
 
-handle_endmodule_statement :: proc(l: ^Lexer) {
-	lexer_advance(l)
-	lexer_skip_newlines_and_whitespaces(l)
-}
-
-handle_assign_statement :: proc(l: ^Lexer, hgr: ^NetlistHyperGraph) {
-	lexer_skip_newlines_and_whitespaces(l)
-	lhs_net: ^Net = hgr.net_hash_map[lexer_scan_ident(l)]
-	lexer_skip_newlines_and_whitespaces(l)
-	if (lexer_peek(l) != EQUAL) { lexer_panic(l, "No = after LHS in assign statement") } else {
-		lexer_advance(l)
-		lexer_skip_newlines_and_whitespaces(l)
-	}
-	rhs_net: ^Net = hgr.net_hash_map[lexer_scan_ident(l)]
-	lexer_skip_newlines_and_whitespaces(l)
+handle_module_statement :: proc(l: ^Lexer, b: ^NetlistBuilder) {
+	lexer_ensure(l, b.module_name == "", "Expected one flattened module")
+	b.module_name = lexer_scan_ident(l)
+	// Yosys repeats the port declarations in the module body.
+	for lexer_peek(l) != SEMICOLON { lexer_advance(l) }
 	lexer_consume(l, SEMICOLON)
-	lexer_skip_newlines_and_whitespaces(l)
-	fmt.println("TODO(rahul):Merge lhs / rhs here and delete/mark alias non-canonical from final rep")
 }
 
-handle_module_statement :: proc(l: ^Lexer, hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator) {
-	lexer_advance(l)
-	lexer_skip_newlines_and_whitespaces(l)
-	module_name := lexer_scan_ident(l) // since we're in module header next scanned thing after module keyword is name of module and then module def
-	lexer_skip_newlines_and_whitespaces(l)
-	if (lexer_peek(l) != LPAREN) { lexer_panic(l, fmt.tprintf("Found %r instead of %r", lexer_peek(l), LPAREN)) } else { lexer_advance(l) }
-	lexer_skip_newlines_and_whitespaces(l)
-	for lexer_peek(l) != SEMICOLON {
-		lexer_skip_newlines_and_whitespaces(l)
-		if lexer_peek(l) == COMMA { lexer_advance(l) } else if lexer_peek(l) == RPAREN { lexer_advance(l) } else { lexer_advance(l) } 	// We advance here since scanning ports in module header is redundant they show up again anyway
-		lexer_skip_newlines_and_whitespaces(l)
+handle_assign_statement :: proc(l: ^Lexer, b: ^NetlistBuilder) -> string {
+	lhs, width, msg := netlist_parse_net_reference(l, b)
+	if msg != "" { return msg }
+	lexer_skip_c_trivia(l)
+	if lexer_peek(l) != EQUAL { return fmt.tprintf("%s:%d: expected a net assignment", l.filepath, l.newlines+1) }
+	lexer_consume(l, EQUAL)
+	lexer_skip_c_trivia(l)
+	if lexer_is_digit(lexer_peek(l)) || lexer_peek(l) == SINGLE_QUOTE {
+		if err := netlist_read_constant(l, b, lhs, width); err != "" { return err }
+	} else {
+		rhs, rhs_width, err := netlist_parse_net_reference(l, b)
+		if err != "" { return err }
+		if width != rhs_width { return fmt.tprintf("%s:%d: expected equal-width net aliases", l.filepath, l.newlines+1) }
+		for i in 0 ..< width { append(&b.aliases, [2]NetID{lhs + NetID(i), rhs + NetID(i)}) }
 	}
-	cell_ptr := hgr.cell_hash_map[module_name]
-	if cell_ptr == nil {
-		cell_ptr = create_cell(hgr = hgr, arena_alloc = arena_alloc, cell_val = Cell{name = module_name, resolved = true, pdk_provided = false})
-	} else { cell_ptr.resolved = true } 	// We know this exists now if it was forward declared
-	lexer_advance(l)
-	lexer_skip_newlines_and_whitespaces(l)
+	lexer_skip_c_trivia(l)
+	if lexer_peek(l) != SEMICOLON { return fmt.tprintf("%s:%d: unsupported assignment expression", l.filepath, l.newlines+1) }
+	lexer_consume(l, SEMICOLON)
+	return ""
 }
 
-handle_net_creation :: proc(ident: string, hgr: ^NetlistHyperGraph, l: ^Lexer, arena_alloc: mem.Allocator) {
-	ident_net_type: NetType
-	switch ident {
-	case KEYWORD_WIRE, KEYWORD_REG: ident_net_type = .INTERNAL
-	case KEYWORD_INPUT: ident_net_type = .MODULE_INPUT
-	case KEYWORD_OUTPUT: ident_net_type = .MODULE_OUTPUT
-	case KEYWORD_INOUT: ident_net_type = .MODULE_INOUT
-	}
-	lexer_skip_newlines_and_whitespaces(l)
-	msb, lsb := 0, 0
-	if lexer_peek(l) == L_SQUARE_BRACKET {
-		msb, lsb = parse_bus(l)
-		lexer_skip_newlines_and_whitespaces(l)
-	}
-	net_loop: for {
-		name := lexer_scan_ident(l)
-		lo, hi := min(msb, lsb), max(msb, lsb)
-		for i in lo ..= hi {
-			net_name := name if (msb == 0 && lsb == 0) else fmt.tprintf("%s[%d]", name, i)
-			net := hgr.net_hash_map[net_name]
-			if net == nil {
-				if msb != 0 || lsb != 0 { net_name = strings.clone(net_name, arena_alloc) }
-				create_net(
-					hgr = hgr,
-					arena_alloc = arena_alloc,
-					net_val = Net{name = net_name, net_type = ident_net_type, connections = make([dynamic]^InstancePort, arena_alloc)},
-				)
-			} else if ident_net_type != .INTERNAL {
-				net.net_type = ident_net_type
-			}
-		}
-		lexer_skip_newlines_and_whitespaces(l)
-		switch lexer_peek(l) {
-		case COMMA:
-			lexer_advance(l)
-			lexer_skip_newlines_and_whitespaces(l)
-
-		case SEMICOLON:
-			lexer_advance(l)
-			lexer_skip_newlines_and_whitespaces(l)
-			break net_loop
-
-		case: lexer_panic(l, fmt.tprintf("Expected '%r' or '%r' after wire declaration, got %r", COMMA, SEMICOLON, lexer_peek(l)))
-		}
-	}
-}
-
-handle_instantiation :: proc(parent_cell_name: string, hgr: ^NetlistHyperGraph, l: ^Lexer, arena_alloc: mem.Allocator) {
-	// since this is nothing else it has to be an instantiation
-	lexer_skip_newlines_and_whitespaces(l)
-	instance_name := lexer_scan_ident(l)
-	parent_cell_ptr := hgr.cell_hash_map[parent_cell_name] // Try O(1) lookup
-	if parent_cell_ptr == nil {
-		parent_cell_ptr = create_cell(
-			hgr = hgr,
-			cell_val = Cell{name = parent_cell_name, resolved = false, pdk_provided = false},
-			arena_alloc = arena_alloc,
-		)
-	}
-	instance_val: Instance = {
-		name        = instance_name,
-		parent_cell = parent_cell_ptr,
-	}
-	created_instance := create_instance(hgr = hgr, arena_alloc = arena_alloc, inst_val = instance_val, l = l)
-	lexer_skip_newlines_and_whitespaces(l)
-	if lexer_peek(l) == SLASH {
-		netlist_handle_comments(l)
-		lexer_skip_newlines_and_whitespaces(l)
-	}
-
-	if lexer_peek(l) == LPAREN && lexer_peek(l) != 0 { lexer_advance(l) } else { lexer_panic(l, "No ( after cell instantiation") }
-
-	for lexer_peek(l) != SEMICOLON && lexer_peek(l) != 0 {
-		if lexer_peek(l) == DOT {
-			lexer_advance(l)
-			instance_port_name := lexer_scan_ident(l) // Port defined by cell
-			lexer_skip_newlines_and_whitespaces(l)
-			cell_port: ^CellPort // this goes in instance port to point to parent cellport
-			for port in parent_cell_ptr.children_ports {
-				if port.name == instance_port_name {
-					cell_port = port
-					break
-				}
-			}
-			created_instance_port := create_instance_port(
-				l = l,
-				arena_alloc = arena_alloc,
-				instance_port_val = InstancePort {
-					parent_cell_port = cell_port,
-					parent_instance = created_instance,
-					name = instance_port_name,
-					net = nil,
-				},
-			)
-			if lexer_peek(l) != LPAREN { lexer_panic(l, "No ( after port connection") }
-			lexer_advance(l)
-			port_conn_name: string
-			if '0' <= lexer_peek(l) && lexer_peek(l) <= '9' {
-				start := l.idx
-				for lexer_peek(l) != RPAREN && lexer_peek(l) != 0 { lexer_advance(l) }
-				port_conn_name = string(l.src[start:l.idx])
-			} else {
-				port_conn_name = lexer_scan_ident(l)
-			}
-			lexer_skip_newlines_and_whitespaces(l)
-			indexed := lexer_peek(l) == L_SQUARE_BRACKET
-			if indexed {
+// TODO(rahul): map attributes to source lines on the following statement or pin connection.
+check_for_and_handle_attribute :: proc(l: ^Lexer) {
+	for lexer_peek(l) == LPAREN && lexer_peek(l, 1) == ASTERISK {
+		lexer_advance(l, 2)
+		for {
+			lexer_skip_c_trivia(l)
+			lexer_ensure(l, l.idx < len(l.src), "Unterminated Verilog attribute")
+			if lexer_peek(l) == ASTERISK && lexer_peek(l, 1) == RPAREN { break }
+			if lexer_peek(l) == DOUBLE_QUOTE {
 				lexer_advance(l)
-				idx := 0
-				for lexer_peek(l) != R_SQUARE_BRACKET {
-					idx = idx * 10 + int(lexer_peek(l) - '0')
+				for lexer_peek(l) != DOUBLE_QUOTE {
+					if lexer_peek(l) == ESCAPE_SYMBOL { lexer_advance(l) }
 					lexer_advance(l)
 				}
-				port_conn_name = fmt.tprintf("%s[%d]", port_conn_name, idx)
-				lexer_advance(l)
 			}
-			lexer_skip_newlines_and_whitespaces(l)
-			if lexer_peek(l) != RPAREN { lexer_panic(l, "No ) after net conn") }
 			lexer_advance(l)
-			net := hgr.net_hash_map[port_conn_name]
-			if net == nil {
-				if indexed { port_conn_name = strings.clone(port_conn_name, arena_alloc) }
-				net = create_net(
-					hgr = hgr,
-					arena_alloc = arena_alloc,
-					net_val = Net{name = port_conn_name, net_type = .INTERNAL, connections = make([dynamic]^InstancePort, arena_alloc)},
-				)
-			}
-			created_instance_port.net = net
-			append(&net.connections, created_instance_port)
 		}
-		lexer_advance(l); lexer_skip_newlines_and_whitespaces(l)
+		lexer_advance(l, 2)
+		lexer_skip_c_trivia(l)
 	}
-	lexer_advance(l) // advance past semicolon
-	lexer_skip_newlines_and_whitespaces(l)
-
 }
 
-// Parse bus of form [1023:0], which indicates 1024 elements, return msb (1023) and lsb (0)
-parse_bus :: proc(l: ^Lexer) -> (msb: int, lsb: int) {
+parse_bus :: proc(l: ^Lexer) -> (left, right: int) {
+	parse_index :: proc(l: ^Lexer) -> (value: int) {
+		lexer_ensure(l, lexer_is_digit(lexer_peek(l)), "Expected a bit index")
+		for lexer_is_digit(lexer_peek(l)) {
+			value = value * 10 + int(lexer_peek(l) - '0')
+			lexer_advance(l)
+		}
+		return
+	}
 	lexer_consume(l, L_SQUARE_BRACKET)
-	for lexer_peek(l) != COLON && lexer_peek(l) != 0 {
-		msb = msb * 10 + int(lexer_peek(l) - '0')
+	lexer_skip_c_trivia(l)
+	left = parse_index(l)
+	lexer_skip_c_trivia(l)
+	right = left
+	if lexer_peek(l) == COLON {
+		lexer_consume(l, COLON)
+		lexer_skip_c_trivia(l)
+		right = parse_index(l)
+		lexer_skip_c_trivia(l)
+	}
+	lexer_consume(l, R_SQUARE_BRACKET)
+	return
+}
+
+// Simple names have the same identity with or without an escape. Terminate
+// other escapes canonically so \a[0]  and a[0] (and their selects) stay distinct.
+netlist_scan_name :: proc(l: ^Lexer, a: mem.Allocator) -> string {
+	start := l.idx
+	name := lexer_scan_ident(l)
+	if l.src[start] != ESCAPE_SYMBOL { return name }
+	simple := len(name) > 0 && lexer_is_ident_start(name[0])
+	for c in transmute([]byte)name { if !lexer_is_ident_char(c) { simple = false; break } }
+	if simple { return name }
+	if lexer_peek(l) == WHITESPACE { return string(l.src[start:l.idx+1]) }
+	return fmt.aprintf("\\%s ", name, allocator = a)
+}
+
+netlist_get_or_create_net :: proc(b: ^NetlistBuilder, name: string) -> NetID {
+	if id, ok := b.net_hash_map[name]; ok { return id }
+	id := NetID(len(b.names))
+	b.net_hash_map[name] = id
+	append(&b.names, name)
+	return id
+}
+
+handle_net_creation :: proc(l: ^Lexer, b: ^NetlistBuilder, kind: string, arena_alloc: mem.Allocator) {
+	vector := lexer_peek(l) == L_SQUARE_BRACKET
+	left, right := 0, 0
+	if vector { left, right = parse_bus(l) }
+	for {
+		lexer_skip_c_trivia(l)
+		name := netlist_scan_name(l, arena_alloc)
+		first := NetID(0)
+		if vector {
+			bus, exists := b.buses[name]
+			if !exists {
+				bus = {NetID(len(b.names)), left, right}
+				b.buses[name] = bus
+				step := 1 if left < right else -1
+				for i in 0 ..= abs(right - left) {
+					bit := fmt.aprintf("%s[%d]", name, left + i * step, allocator = arena_alloc)
+					id := netlist_get_or_create_net(b, bit)
+					lexer_ensure(l, id == bus.first + NetID(i), "Conflicting bit name")
+				}
+			}
+			lexer_ensure(l, bus.left == left && bus.right == right, "Inconsistent bus declaration")
+			first = bus.first
+		} else {
+			first = netlist_get_or_create_net(b, name)
+		}
+		if kind != "wire" && kind != "reg" {
+			for i in 0 ..= abs(right - left) {
+				id := first + NetID(i)
+				port := ModulePort {
+					name = b.names[id],
+					net  = id,
+				}
+				switch kind {
+				case "input": port.direction = .Input
+				case "output": port.direction = .Output
+				case "inout": port.direction = .Inout
+				}
+				append(&b.module_ports, port)
+			}
+		}
+		lexer_skip_c_trivia(l)
+		if lexer_peek(l) != COMMA { break }
+		lexer_consume(l, COMMA)
+	}
+	lexer_consume(l, SEMICOLON)
+}
+
+// A scalar, bus, or part select occupies a contiguous run of temporary IDs in declaration order.
+netlist_parse_net_reference :: proc(l: ^Lexer, b: ^NetlistBuilder) -> (first: NetID, width: int, msg: string) {
+	if !lexer_is_ident_start(lexer_peek(l)) && lexer_peek(l) != ESCAPE_SYMBOL {
+		return 0, 0, fmt.tprintf("%s:%d: expected a net reference", l.filepath, l.newlines+1)
+	}
+	name := netlist_scan_name(l, b.names.allocator)
+	bus, vector := b.buses[name]
+	if !vector { return netlist_get_or_create_net(b, name), 1, "" }
+	lexer_skip_c_trivia(l)
+	left, right := bus.left, bus.right
+	if lexer_peek(l) == L_SQUARE_BRACKET { left, right = parse_bus(l) }
+	lo, hi := min(bus.left, bus.right), max(bus.left, bus.right)
+	lexer_ensure(l, min(left, right) >= lo && max(left, right) <= hi, "Bit select outside bus")
+	lexer_ensure(l, left == right || (left < right) == (bus.left < bus.right), "Reversed part select")
+	return bus.first + NetID(abs(left - bus.left)), abs(right - left) + 1, ""
+}
+
+// Decode from the least significant end. Only the destination width costs
+// storage, even for very wide literals. Unsigned extension happens after sizing.
+netlist_read_constant :: proc(l: ^Lexer, b: ^NetlistBuilder, first: NetID, width: int) -> string {
+	digit :: proc(c: byte) -> (value: byte, state: NetConstant) {
+		switch c {
+		case '0'..='9': return c-'0', .Zero
+		case 'a'..='f': return c-'a'+10, .Zero
+		case 'A'..='F': return c-'A'+10, .Zero
+		case 'x', 'X': return 0, .X
+		case 'z', 'Z', '?': return 0, .Z
+		}
+		return 0, .None
+	}
+	start := l.idx
+	for lexer_is_digit(lexer_peek(l)) || lexer_peek(l) == '_' { lexer_advance(l) }
+	size := string(l.src[start:l.idx])
+	bits, stride := 1, 1
+	fill := false
+	if lexer_peek(l) == SINGLE_QUOTE {
 		lexer_advance(l)
+		if size == "" {
+			fill = true // SystemVerilog '0, '1, 'x, 'z
+			bits = width
+		} else {
+			n, ok := strconv.parse_int(size, 10)
+			if !ok || n <= 0 { return fmt.tprintf("%s:%d: invalid constant width", l.filepath, l.newlines+1) }
+			switch lexer_peek(l) {
+			case 'b', 'B': stride = 1
+			case 'h', 'H': stride = 4
+			case: return fmt.tprintf("%s:%d: expected a binary or hexadecimal constant", l.filepath, l.newlines+1)
+			}
+			bits = n
+			lexer_advance(l)
+			lexer_skip_c_trivia(l)
+		}
+		start = l.idx
+		for lexer_is_ident_char(lexer_peek(l)) || lexer_peek(l) == '?' {
+			c := lexer_peek(l)
+			if c != '_' || l.idx == start {
+				v, state := digit(c)
+				if state == .None || stride == 1 && v > 1 {
+					return fmt.tprintf("%s:%d: invalid constant digit %c", l.filepath, l.newlines+1, c)
+				}
+			}
+			lexer_advance(l)
+		}
+		if start == l.idx || fill && (l.idx-start != 1 || l.src[start] == '?') {
+			return fmt.tprintf("%s:%d: invalid constant", l.filepath, l.newlines+1)
+		}
+	} else if size != "0" && size != "1" {
+		return fmt.tprintf("%s:%d: expected 0, 1 or a sized constant", l.filepath, l.newlines+1)
 	}
-	lexer_advance(l)
-	for lexer_peek(l) != R_SQUARE_BRACKET && lexer_peek(l) != 0 {
-		lsb = lsb * 10 + int(lexer_peek(l) - '0')
-		lexer_advance(l)
+	v, pad := digit(l.src[start])
+	if fill && v == 1 { pad = .One }
+	j := l.idx
+	state := pad
+	for i in 0..<width {
+		value := NetConstant.Zero
+		if i < bits {
+			if i % stride == 0 {
+				for j > start && l.src[j-1] == '_' { j -= 1 }
+				v, state = 0, pad
+				if j > start { j -= 1; v, state = digit(l.src[j]) }
+			}
+			value = .One if v & 1 != 0 else state
+			v >>= 1
+		}
+		append(&b.drivers, {first + NetID(width-1-i), value})
 	}
-	lexer_advance(l)
-	return msb, lsb
+	return ""
 }
 
-create_instance :: proc(hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator, inst_val: Instance, l: ^Lexer) -> ^Instance {
-	lexer_ensure(l = l, condition = inst_val.parent_cell != nil, err_msg = fmt.tprint("No parent cell provided for instance", inst_val.name))
-	inst := new(Instance, arena_alloc)
-	inst^ = inst_val
-	inst.id = InstanceID(len(hgr.instances))
-	inst.ports = make([dynamic]^InstancePort, arena_alloc)
-	hgr.instance_hash_map[inst.name] = inst
-	append(&hgr.instances, inst)
-	return inst
-}
-
-create_cell :: proc(hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator, cell_val: Cell) -> ^Cell {
-	cell := new(Cell, arena_alloc)
-	cell^ = cell_val
-	cell.children_ports.allocator = arena_alloc
-	cell.id = CellID(len(hgr.cells))
-	hgr.cell_hash_map[cell.name] = cell
-	append(&hgr.cells, cell)
-	return cell
-}
-
-create_instance_port :: proc(arena_alloc: mem.Allocator, instance_port_val: InstancePort, l: ^Lexer) -> ^InstancePort {
-	instance_port_parent_instance_ptr := instance_port_val.parent_instance
-	lexer_ensure(l = l, condition = instance_port_parent_instance_ptr != nil, err_msg = "Trying to add a port to a nil instance")
-	id := InstancePortID(len(instance_port_parent_instance_ptr.ports))
-	instance_port := new(InstancePort, arena_alloc)
-	instance_port^ = instance_port_val
-	instance_port.id = id
-	append(&instance_port_parent_instance_ptr.ports, instance_port)
-	return instance_port
-}
-
-create_cell_port :: proc(parent_cell_ptr: ^Cell, arena_alloc: mem.Allocator, name: string) -> ^CellPort {
-	id := CellPortID(len(parent_cell_ptr.children_ports))
-	cell_port := new(CellPort, arena_alloc)
-	cell_port^ = CellPort {
-		name        = name,
-		id          = id,
-		parent_cell = parent_cell_ptr,
+handle_instantiation :: proc(l: ^Lexer, b: ^NetlistBuilder, cell_name: string) -> string {
+	name := lexer_scan_ident(l)
+	cell, exists := b.cell_hash_map[cell_name]
+	if !exists { return fmt.tprintf("%s:%d: missing LEF macro %q for instance %q", l.filepath, l.newlines + 1, cell_name, name) }
+	instance := InstanceID(len(b.cells))
+	b.instance_hash_map[name] = instance
+	append(&b.inst_names, name)
+	append(&b.cells, cell)
+	append(&b.first_pins, u32(len(b.pin_nets)))
+	ports := b.macros[cell].pins
+	lexer_skip_c_trivia(l)
+	lexer_consume(l, LPAREN)
+	lexer_skip_c_trivia(l)
+	for lexer_peek(l) != RPAREN {
+		check_for_and_handle_attribute(l)
+		lexer_consume(l, DOT)
+		lexer_skip_c_trivia(l)
+		pin := lexer_scan_ident(l)
+		index := 0
+		for index < len(ports) && ports[index].name != pin { index += 1 }
+		if index ==
+		   len(ports) { return fmt.tprintf("%s:%d: missing LEF pin %s.%s for instance %q", l.filepath, l.newlines + 1, cell_name, pin, name) }
+		lexer_skip_c_trivia(l)
+		lexer_consume(l, LPAREN)
+		lexer_skip_c_trivia(l)
+		if lexer_peek(l) != RPAREN {
+			id: NetID
+			if lexer_is_digit(lexer_peek(l)) || lexer_peek(l) == SINGLE_QUOTE {
+				id = NetID(len(b.names))
+				append(&b.names, "")
+				if err := netlist_read_constant(l, b, id, 1); err != "" { return err }
+			} else {
+				net, width, err := netlist_parse_net_reference(l, b)
+				if err != "" { return err }
+				if width != 1 { return fmt.tprintf("%s:%d: expected a scalar cell pin", l.filepath, l.newlines+1) }
+				id = net
+			}
+			append(&b.pin_instances, instance)
+			append(&b.cell_pins, CellPinID(index))
+			append(&b.pin_nets, id)
+			lexer_skip_c_trivia(l)
+			if lexer_peek(l) != RPAREN { return fmt.tprintf("%s:%d: unsupported pin expression", l.filepath, l.newlines+1) }
+		}
+		lexer_consume(l, RPAREN)
+		lexer_skip_c_trivia(l)
+		if lexer_peek(l) != COMMA { break }
+		lexer_consume(l, COMMA)
+		lexer_skip_c_trivia(l)
 	}
-	append(&parent_cell_ptr.children_ports, cell_port)
-	return cell_port
+	lexer_consume(l, RPAREN)
+	lexer_skip_c_trivia(l)
+	lexer_consume(l, SEMICOLON)
+	return ""
 }
 
-create_net :: proc(hgr: ^NetlistHyperGraph, arena_alloc: mem.Allocator, net_val: Net) -> ^Net {
-	net := new(Net, arena_alloc)
-	net^ = net_val
-	net.id = NetID(len(hgr.nets))
-	hgr.net_hash_map[net.name] = net
-	append(&hgr.nets, net)
-	return net
+// A self-parent is the temporary representative. Skip every other ancestor on the way up.
+netlist_find_alias_root :: proc(parents: []NetID, id: NetID) -> NetID {
+	n := id
+	for parents[n] != n {
+		parents[n] = parents[parents[n]]
+		n = parents[n]
+	}
+	return n
+}
+
+// Assigns can follow their users. Keep declaration IDs stable until all slices have been parsed.
+merge_net_aliases :: proc(b: ^NetlistBuilder) {
+	if len(b.aliases) == 0 { return }
+	parents := make([]NetID, len(b.names))
+	ranks := make([]u8, len(b.names))
+	for &parent, i in parents { parent = NetID(i) }
+	for pair in b.aliases {
+		x := netlist_find_alias_root(parents, pair[0])
+		y := netlist_find_alias_root(parents, pair[1])
+		if x == y { continue }
+		if ranks[x] < ranks[y] { x, y = y, x }
+		parents[y] = x
+		if ranks[x] == ranks[y] { ranks[x] += 1 }
+	}
+
+	// Compact names in first-seen order. Zero denotes a group without an ID yet.
+	root_id_plus_one := make([]NetID, len(b.names))
+	canonical := make([]NetID, len(b.names))
+	count := 0
+	for name, i in b.names {
+		root := netlist_find_alias_root(parents, NetID(i))
+		if root_id_plus_one[root] == 0 {
+			b.names[count] = name
+			count += 1
+			root_id_plus_one[root] = NetID(count)
+		}
+		canonical[i] = root_id_plus_one[root] - 1
+		if name != "" && canonical[i] != NetID(i) { b.net_hash_map[name] = canonical[i] }
+	}
+	resize(&b.names, count)
+	for &port in b.module_ports { port.net = canonical[port.net] }
+	for &net in b.pin_nets { net = canonical[net] }
+	for &driver in b.drivers { driver.net = canonical[driver.net] }
+}
+
+build_hypergraph :: proc(b: ^NetlistBuilder, a: mem.Allocator) -> (NetlistHyperGraph, string) {
+	merge_net_aliases(b)
+	b.constants = make([]NetConstant, len(b.names), a)
+	for driver in b.drivers {
+		if old := b.constants[driver.net]; old != .None && old != driver.value {
+			return {}, fmt.tprintf("Conflicting constant drivers on net %q", b.names[driver.net])
+		}
+		b.constants[driver.net] = driver.value
+	}
+	append(&b.first_pins, u32(len(b.pin_nets)))
+	b.nets = b.names[:]
+	b.ports = b.module_ports[:]
+	b.instance_names = b.inst_names[:]
+	c := &b.connectivity
+	c.instance_cell = b.cells[:]
+	c.instance_pin_offsets = b.first_pins[:]
+	c.pin_instance = b.pin_instances[:]
+	c.pin_cell_pin = b.cell_pins[:]
+	c.pin_net = b.pin_nets[:]
+	c.net_pin_offsets, c.net_pins = build_net_pin_ranges(c.pin_net, len(b.nets), a)
+	return b.graph, ""
+}
+
+build_net_pin_ranges :: proc(pin_net: []NetID, net_count: int, allocator: mem.Allocator) -> (offsets: []u32, pins: []PinID) {
+	ensure(u64(len(pin_net)) <= u64(max(u32)), "Pin count exceeds 32-bit offsets")
+	offsets = make([]u32, net_count + 1, allocator)
+	pins = make([]PinID, len(pin_net), allocator)
+	for net in pin_net { offsets[net] += 1 }
+	for i in 0 ..< net_count { offsets[i + 1] += offsets[i] }
+	// Scatter backwards so each end offset becomes its start, preserving pin order without a cursor array.
+	#reverse for net, i in pin_net {
+		offsets[net] -= 1
+		pins[offsets[net]] = PinID(i)
+	}
+	return
 }
