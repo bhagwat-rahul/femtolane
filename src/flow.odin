@@ -68,7 +68,7 @@ run_flow :: proc(directory_paths: []string, top_name: string) -> (gds_filepath: 
 	gate_netlist_path := "/outfilepath" // TODO(rahul): os.create_file
 
 	synthesis_script := fmt.tprintfln(
-		"read_verilog -sv %s\nread_liberty -lib %s\nsynth -top %s\ndfflibmap -liberty %s\nabc -liberty %s\nwrite_verilog -noattr -noexpr -nodec %s\n",
+		"read_verilog -sv %s\nread_liberty -lib %s\nsynth -flatten -top %s\ndfflibmap -liberty %s\nabc -liberty %s\nwrite_verilog -noexpr -nodec %s\n",
 		read_verilog_paths,
 		lib_filepaths[0],
 		top_name,
@@ -80,8 +80,12 @@ run_flow :: proc(directory_paths: []string, top_name: string) -> (gds_filepath: 
 	// synthesize
 	convert_rtl_to_gate_netlist(synthesis_script)
 
-	// lexgraph all verilog files
-	netlist_hypergraph := lex_gate_level_netlist_and_create_hypergraph(gate_netlist_path, flow_allocator)
+	graph, msg := netlist_read_gate_netlist_build_hypergraph(gate_netlist_path, database.lef_data.macros, flow_allocator)
+	ensure(msg == "", msg)
+	database.netlist_data = {
+		filepath   = gate_netlist_path,
+		hypergraph = graph,
+	}
 
 	return gds_filepath
 }
