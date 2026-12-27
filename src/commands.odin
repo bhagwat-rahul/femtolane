@@ -58,6 +58,7 @@ run_cli :: proc(args: []string) -> int {
 	session := CommandSession {
 		allocator = virtual.arena_allocator(&arena),
 	}
+	defer netlist_destroy(&session.db.netlist_data.hypergraph)
 	gui := args[0] == "--gui"
 	start := 1 if gui else 0
 	for start < len(args) {
@@ -119,11 +120,11 @@ command_read_netlist :: proc(s: ^CommandSession, paths: []string) -> string {
 }
 
 command_write_netlist_hypergraph_to_json_file :: #force_inline proc(
-	netlist_hypergraph: NetlistHyperGraph,
+	netlist_hypergraph: ^NetlistHyperGraph,
 	outfilepath: string,
 	allocator: mem.Allocator = context.allocator,
 ) {
-	json_marshal_data_and_write_json_file(filepath = outfilepath, data = netlist_hypergraph, allocator = allocator)
+	json_write_netlist(outfilepath, netlist_hypergraph, allocator)
 }
 
 command_print_design_summary :: proc(session: ^CommandSession, _: []string) -> string {
@@ -133,7 +134,7 @@ command_print_design_summary :: proc(session: ^CommandSession, _: []string) -> s
 		len(session.db.lef_data.macros),
 		len(session.db.liberty_data),
 		len(g.connectivity.instance_cell),
-		len(g.nets),
+		name_count(&g.nets),
 	)
 	return ""
 }

@@ -2,8 +2,7 @@
 
 A performant, simple *physical design tool* to convert your RTL (Register-Transfer Level) design to an OASIS (Open Artwork System Interchange Standard) binary.
 
-Will be written in Odin with no dependencies except odin stdlib, and *maybe* `vendor:raylib` for the rendering since it handles platform specific rendering.
-Platform native, statically linked binaries will be shipped for frictionless use.
+Written in Odin, with 0 external dependencies except Odin stdlib and what's shipped in Odin's `vendor` packages.
 
 Meant to be a more performant and simpler alternative to:
 1. [OpenROAD](https://github.com/The-OpenROAD-Project/OpenROAD)
@@ -21,8 +20,14 @@ We will ship binaries for all major operating systems (windows, linux/unix based
 - To build the project you will need the Odin compiler and stdlib.
 - You can install it by following the instuctions on [Odin's Official Website](https://odin-lang.org/docs/install/)
 - Once Odin is installed you can either run the program by running `odin run src` or build it using `odin build src` (both from repository root)
-- On Linux, you need to explicitly pass a linker flag for dbus like `--extra-linker-flags:"-ldbus-1"` since that is what we use to show native file dialogs. (eg. `odin run src --extra-linker-flags:"-ldbus-1"` / `odin build src --extra-linker-flags:"-ldbus-1"`)
-- It may also be good to compile it as position independent code by passing `-reloc-mode:pic`, this will allow it run on Android/iOS and some other platforms.
+- On Linux, install the X11, EGL and D-Bus development packages (`libx11-dev libegl1-mesa-dev libdbus-1-dev` on Ubuntu). Odin links X11 and EGL automatically. Pass the D-Bus flag for native file dialogs: `odin build src -extra-linker-flags:"-ldbus-1"` or `odin run src -extra-linker-flags:"-ldbus-1" -- --gui`.
+- It may also be good to compile it as position independent code by passing `-reloc-mode:pic`, this allows running on Android/iOS and other platforms.
+
+### Tests
+
+Run `odin test tests -all-packages -overlay:tests/gui/overlay.json` from the repository root for the full suite, or `odin test src/gui -all-packages -overlay:tests/gui/overlay.json` for GUI tests only.
+
+The [overlay](tests/gui/overlay.json) lets Odin compile the tests in `tests/gui/` alongside the private GUI, drawing and platform code without including them in normal builds. Add a mapping there for each new GUI test file.
 
 ### CLI and in-process commands
 
@@ -32,7 +37,9 @@ We will ship binaries for all major operating systems (windows, linux/unix based
 odin run src -- read-lef tech.tlef cells.lef --then read-liberty typical.lib.gz --then read-netlist top.v
 ```
 
-Supply technology LEF before cell LEF. A session accepts one LEF stack, one mapped netlist, and any number of Liberty libraries. The CLI prints the resulting database counts and exits; it does not save a project or run synthesis.
+Run `read-lef` before `read-netlist`, with technology LEF before cell LEF. A session accepts one LEF stack and one flattened, mapped netlist. Each instance and named pin must match a macro and pin in that stack. Liberty libraries are optional for netlist import. The CLI prints the resulting database counts and exits; it does not save a project or run synthesis.
+
+Use `--then print-design-summary` to print counts at any point in a command chain. It takes no arguments. If it ends the chain, the CLI prints the summary only once.
 
 Odin callers can enumerate `COMMANDS` and call `command_execute(&session, name, paths)` directly. Initialize `CommandSession.allocator` with a caller-owned arena; `session.db` remains valid until that arena is destroyed. Command validation returns a diagnostic string (empty on success). The underlying parsers can still panic on malformed input; this is a local API, not a network service.
 

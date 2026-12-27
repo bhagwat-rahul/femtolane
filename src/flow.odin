@@ -81,6 +81,7 @@ run_flow :: proc(directory_paths: []string, top_name: string) -> (gds_filepath: 
 	convert_rtl_to_gate_netlist(synthesis_script)
 
 	graph, msg := netlist_read_gate_netlist_build_hypergraph(gate_netlist_path, database.lef_data.macros, flow_allocator)
+	defer netlist_destroy(&graph)
 	ensure(msg == "", msg)
 	database.netlist_data = {
 		filepath   = gate_netlist_path,
