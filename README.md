@@ -44,4 +44,3 @@ Odin callers can enumerate `COMMANDS` and call `command_execute(&session, name, 
 4. Filenames are all lowercase with `_` like `example_file.odin`
 5. Spaces between operators like `c = a + b` and not `c=a+b`
 6. Types capitalize each word with no underscore like `MyType`
-7. Don't alias imports so don't import like `import ex "example"` just `import `example` (exception for name collision / super long name but unlikely cz we're low dependency)
