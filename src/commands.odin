@@ -7,21 +7,21 @@ import "core:strings"
 
 // The caller owns the arena and keeps it alive as long as the session.
 CommandSession :: struct {
-	db: CoreDatabase,
-	allocator: mem.Allocator,
+	db:         CoreDatabase,
+	allocator:  mem.Allocator,
 	lef_loaded: bool,
 }
 
 Command :: struct {
 	name, description: string,
-	multiple_paths: bool,
-	run: proc(s: ^CommandSession, paths: []string) -> string,
+	multiple_paths:    bool,
+	run:               proc(s: ^CommandSession, paths: []string) -> string,
 }
 
-COMMANDS :: [?]Command{
+COMMANDS :: [?]Command {
 	{"read-lef", "Load one ordered technology + cell LEF stack.", true, command_read_lef},
 	{"read-liberty", "Append Liberty libraries (.lib or .lib.gz).", true, command_read_liberty},
-	{"read-netlist", "Load one gate-level Verilog netlist.", false, command_read_netlist},
+	{"read-netlist", "Load a flattened, mapped Verilog netlist after read-lef.", false, command_read_netlist},
 }
 
 // Empty string on success; formatted diagnostics use context.temp_allocator.
@@ -52,8 +52,14 @@ command_read_liberty :: proc(s: ^CommandSession, paths: []string) -> string {
 }
 
 command_read_netlist :: proc(s: ^CommandSession, paths: []string) -> string {
+	if !s.lef_loaded { return "read-netlist requires read-lef first" }
 	if s.db.netlist_data.filepath != "" { return "netlist already loaded in this session" }
-	s.db.netlist_data = {filepath = strings.clone(paths[0], s.allocator), hypergraph = lex_gate_level_netlist_and_create_hypergraph(paths[0], s.allocator)}
+	graph, msg := netlist_read_gate_netlist_build_hypergraph(paths[0], s.db.lef_data.macros, s.allocator)
+	if msg != "" { return msg }
+	s.db.netlist_data = {
+		filepath   = strings.clone(paths[0], s.allocator),
+		hypergraph = graph,
+	}
 	return ""
 }
 
@@ -63,6 +69,10 @@ command_write_netlist_hypergraph_to_json_file :: #force_inline proc(
 	allocator: mem.Allocator = context.allocator,
 ) {
 	json_marshal_data_and_write_json_file(filepath = outfilepath, data = netlist_hypergraph, allocator = allocator)
+}
+
+command_print_netlist_stats :: proc(netlist_hypergraph: NetlistHyperGraph) {
+
 }
 
 command_generate_write_abstract_lef_file :: proc(filepath: string, lef_input: LefDatabase) {
