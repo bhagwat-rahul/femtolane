@@ -25,9 +25,17 @@ We will ship binaries for all major operating systems (windows, linux/unix based
 
 ### Tests
 
-Run `odin test tests -all-packages -overlay:tests/gui/overlay.json` from the repository root for the full suite, or `odin test src/gui -all-packages -overlay:tests/gui/overlay.json` for GUI tests only.
+Run from the repository root. On Linux, append `-extra-linker-flags:"-ldbus-1"`.
 
-The [overlay](tests/gui/overlay.json) lets Odin compile the tests in `tests/gui/` alongside the private GUI, drawing and platform code without including them in normal builds. Add a mapping there for each new GUI test file.
+```sh
+odin test tests -all-packages -overlay:tests/overlay.json  # Full suite
+odin test tests/lef                                       # One subsystem
+odin test src -all-packages -overlay:tests/overlay.json    # GUI, palette, drawing and platform
+```
+
+[tests/test.odin](tests/test.odin) only imports test packages. Use `-all-packages` to run their tests. Add new subsystem packages there with `@(require) import`. The [overlay](tests/overlay.json) maps tests that need private declarations into their source packages for test builds only.
+
+Self-contained tests run without a PDK. Odin automatically includes GT2N and SKY130 integration tests when it finds their technology LEFs under `.references/test-data/gt2n` and `.references/sky130-reference-files`. Override those directories with `-define:GT2N_DIR=...` and `-define:SKY130_LEF_DIR=...`. To enable the other integration tests, pass `-define:ASAP7_LEF_DIR=...`, `-define:ASAP7_LIB_DIR=...` (the directory containing `NLDM/`), or `-define:IHP_TECH_LEF=...` (the technology LEF file).
 
 ### CLI and in-process commands
 

@@ -1,19 +1,23 @@
-package file_picker
+package platform
+
 import "core:strings"
 import "vendor:darwin/AppKit"
 
+@(private)
 ns_string :: #force_inline proc(text: string) -> ^AppKit.String {
 	value := AppKit.String.alloc()->initWithOdinString(text)
 	value->autorelease()
 	return value
 }
 
+@(private)
 file_url :: #force_inline proc(path: string) -> ^AppKit.URL {
 	value := AppKit.URL.alloc()->initFileURLWithPath(ns_string(path))
 	value->autorelease()
 	return value
 }
 
+@(private)
 allowed_types_array :: proc(filters: []File_Type_Filter) -> ^AppKit.Array {
 	count := 0
 	for filter in filters {
@@ -39,6 +43,7 @@ allowed_types_array :: proc(filters: []File_Type_Filter) -> ^AppKit.Array {
 	return value
 }
 
+@(private)
 clone_url_path :: #force_inline proc(url: ^AppKit.URL, allocator := context.temp_allocator) -> string {
 	return "" if url == nil else (strings.clone(string(url->fileSystemRepresentation()), allocator) or_else "")
 }

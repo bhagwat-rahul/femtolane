@@ -42,7 +42,7 @@ import "core:reflect"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
-import "file_picker"
+import "platform"
 
 LEF_COMMENT :: '#'
 LEF_DEFAULT_BUS_BIT_CHARS :: "[]"
@@ -689,11 +689,7 @@ lef_read_file_into_database :: proc(filepath: string, allocator: mem.Allocator, 
 	resolved_lef_path := filepath
 	if len(resolved_lef_path) == 0 {
 		fmt.println("Please select a lef file")
-		file_picker_request := file_picker.File_Picker_Request {
-			mode  = .Open_File,
-			title = "Select lef file",
-		}
-		resolved_lef_path = file_picker.pick_path(file_picker_request)
+		resolved_lef_path = platform.pick_path({mode = .Open_File, title = "Select lef file"})
 	}
 	ensure(len(resolved_lef_path) > 0, "Program terminated as you did not select a liberty file")
 

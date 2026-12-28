@@ -1,0 +1,16 @@
+{
+  "name": "femtolane-icons",
+  "hinting": false,
+  "units_per_em": 1000,
+  "ascent": 850,
+  "glyphs": [
+    {"uid":"44e04715aecbca7f266a17d5a7863c68", "src":"fontawesome", "css":"plus", "code":43},
+    {"uid":"53dd31a6cc6438192b2d7b09b1c1dd45", "src":"fontawesome", "css":"columns", "code":67},
+    {"uid":"48b87105bd38c20315f1b705b8c7b38c", "src":"fontawesome", "css":"list", "code":76},
+    {"uid":"07f0832c07f3d9713fffb06c8bffa027", "src":"fontawesome", "css":"window-maximize", "code":77},
+    {"uid":"d0e62145dbf40f30e47b3819b8b43a8f", "src":"fontawesome", "css":"window-restore", "code":82},
+    {"uid":"21b42d3c3e6be44c3cc3d73042faa216", "src":"fontawesome", "css":"sliders", "code":83},
+    {"uid":"8fb55fd696d9a0f58f3b27c1d8633750", "src":"fontawesome", "css":"table", "code":84},
+    {"uid":"5211af474d3a9848f67f945e2ccaf143", "src":"fontawesome", "css":"cancel", "code":88}
+  ]
+}

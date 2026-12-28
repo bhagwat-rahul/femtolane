@@ -1,0 +1,13 @@
+{
+  "Replace": {
+    "src/palette_test.odin": "tests/gui/palette_test.odin",
+    "src/gui/clipboard_test_linux.odin": "tests/gui/clipboard_test_linux.odin",
+    "src/gui/dock_test.odin": "tests/gui/dock_test.odin",
+    "src/gui/line_edit_test.odin": "tests/gui/line_edit_test.odin",
+    "src/gui/scroll_test.odin": "tests/gui/scroll_test.odin",
+    "src/gui/search_test.odin": "tests/gui/search_test.odin",
+    "src/gui/ui_test.odin": "tests/gui/ui_test.odin",
+    "src/gui/draw/draw_test.odin": "tests/gui/draw/draw_test.odin",
+    "src/platform/platform_test.odin": "tests/platform/platform_test.odin"
+  }
+}

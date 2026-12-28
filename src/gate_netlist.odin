@@ -16,7 +16,7 @@ import "core:mem/virtual"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "file_picker"
+import "platform"
 
 // IDs for fast lookup
 CellID :: distinct u16
@@ -120,11 +120,7 @@ netlist_read_gate_netlist_build_hypergraph :: proc(
 	resolved_gate_netlist_path := gate_netlist_path
 	if len(resolved_gate_netlist_path) == 0 {
 		fmt.println("Please select a gate-level verilog netlist file")
-		file_picker_request := file_picker.File_Picker_Request {
-			mode  = .Open_File,
-			title = "Select Gate-Level Netlist",
-		}
-		resolved_gate_netlist_path = file_picker.pick_path(file_picker_request)
+		resolved_gate_netlist_path = platform.pick_path({mode = .Open_File, title = "Select Gate-Level Netlist"})
 	}
 	ensure(len(resolved_gate_netlist_path) > 0, "Program terminated as you did not select a file to lexgraph")
 	file, err := os.open(resolved_gate_netlist_path)

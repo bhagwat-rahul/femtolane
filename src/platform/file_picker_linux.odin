@@ -1,25 +1,30 @@
-package file_picker
+package platform
+
 import "core:c"
 import "core:fmt"
 import "core:strings"
 
+@(private)
 DBusConnection :: rawptr
+@(private)
 DBusMessage :: rawptr
 
+@(private)
 DBusError :: struct {
 	name:    cstring,
 	message: cstring,
 	_opaque: [64]byte,
 }
 
+@(private)
 DBusMessageIter :: struct {
 	_opaque: [64]byte,
 }
 
+@(private)
 DBUS_BUS_SESSION: c.int : 0
 
-
-@(default_calling_convention = "c")
+@(private, default_calling_convention = "c")
 foreign _ {
 	dbus_error_init :: proc(err: ^DBusError) ---
 	dbus_bus_get :: proc(bus: c.int, err: ^DBusError) -> DBusConnection ---

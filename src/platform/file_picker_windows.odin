@@ -1,10 +1,9 @@
-package file_picker
+package platform
+
 import "core:strings"
 import "core:sys/windows"
 
-@(init)
-set :: proc "contextless" () { windows.SetProcessDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
-
+@(private)
 first_allowed_extension :: #force_inline proc(filters: []File_Type_Filter) -> string {
 	for filter in filters {
 		for ext in filter.extensions {
@@ -14,6 +13,7 @@ first_allowed_extension :: #force_inline proc(filters: []File_Type_Filter) -> st
 	return ""
 }
 
+@(private)
 windows_filter_pattern :: proc(filter: File_Type_Filter) -> string {
 	patterns := make([]string, len(filter.extensions), context.temp_allocator)
 	count := 0

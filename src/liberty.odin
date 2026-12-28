@@ -13,7 +13,7 @@ import "base:runtime"
 import "core:strconv"
 import "core:strings"
 import "core:time/datetime"
-import "file_picker"
+import "platform"
 
 LibertyProcessCorner :: distinct string
 LibertyPVTCorner :: struct {
@@ -445,11 +445,7 @@ liberty_read_file :: proc(liberty_filepath: string, allocator: mem.Allocator, pr
 	resolved_liberty_path := liberty_filepath
 	if len(resolved_liberty_path) == 0 {
 		fmt.println("Please select a liberty file")
-		file_picker_request := file_picker.File_Picker_Request {
-			mode  = .Open_File,
-			title = "Select lib file",
-		}
-		resolved_liberty_path = file_picker.pick_path(file_picker_request)
+		resolved_liberty_path = platform.pick_path({mode = .Open_File, title = "Select lib file"})
 	}
 	ensure(len(resolved_liberty_path) > 0, "Program terminated as you did not select a liberty file")
 	heap := runtime.heap_allocator()

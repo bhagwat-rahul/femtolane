@@ -73,7 +73,7 @@ run_cli :: proc(args: []string) -> int {
 		start = end + 1
 		if start == len(args) { fmt.eprintln("expected a command after --then"); return 2 }
 	}
-	// if gui { return run_gui(&session) } Commented since this will come in later commit
+	if gui { return run_gui(&session) }
 	if args[start] != PRINT_DESIGN_SUMMARY { command_print_design_summary(&session, nil) }
 	return 0
 }
