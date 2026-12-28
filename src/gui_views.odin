@@ -1,3 +1,4 @@
+// TODO(rahul): Rewrite COMPLETELY (can reuse per tab state mgmt)
 package main
 
 import "core:fmt"

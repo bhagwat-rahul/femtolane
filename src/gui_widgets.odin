@@ -1,3 +1,4 @@
+// TODO(rahul): Rewrite COMPLETELY, can keep command_button
 package main
 
 import "command"
