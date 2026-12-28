@@ -3,9 +3,16 @@ package platform
 import "base:intrinsics"
 import "core:strings"
 import NS "vendor:darwin/AppKit"
+import CA "vendor:darwin/QuartzCore"
 
 Native :: struct {
 	window: ^NS.Window,
+}
+
+set_window_layer :: proc(layer: ^CA.Layer) {
+	view := state.native.window->contentView()
+	view->setLayer(layer)
+	if layer != nil { view->setWantsLayer(true) }
 }
 
 clipboard_write :: proc(value: string) -> bool {

@@ -1,10 +1,11 @@
+#+build darwin:default
 #+private
 package render
 
 import "../../platform"
 import "../../profile"
 import "core:fmt"
-import NS "vendor:darwin/AppKit"
+import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
 import CA "vendor:darwin/QuartzCore"
 
@@ -69,16 +70,14 @@ backend_init :: proc() -> string {
 	metal.layer = CA.MetalLayer.alloc()->init()
 	metal.layer->setDevice(metal.device)
 	metal.layer->setPixelFormat(.BGRA8Unorm)
-	view := platform.state.native.window->contentView()
-	view->setLayer(metal.layer)
-	view->setWantsLayer(true)
+	platform.set_window_layer(metal.layer)
 	return ""
 }
 
 backend_destroy :: proc() {
 	NS.scoped_autoreleasepool()
 	if metal.layer != nil {
-		platform.state.native.window->contentView()->setLayer(nil)
+		platform.set_window_layer(nil)
 		metal.layer->release()
 	}
 	if metal.atlas != nil { metal.atlas->release() }

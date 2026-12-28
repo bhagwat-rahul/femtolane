@@ -1,3 +1,4 @@
+#+build linux:default
 #+private
 package render
 
@@ -5,7 +6,6 @@ import "../../platform"
 import "../../profile"
 import gl "vendor:OpenGL"
 import "vendor:egl"
-import "vendor:x11/xlib"
 
 gpu: struct {
 	display: egl.Display,
@@ -55,18 +55,17 @@ backend_init :: proc() -> string {
 	gpu.display = d
 	if !egl.BindAPI(egl.OPENGL_API) { return "EGL does not support desktop OpenGL" }
 
-	// CreateSimpleWindow inherits the root visual. EGL must use that same visual.
+	// EGL must match the window's visual.
 	attrs := [?]i32{egl.SURFACE_TYPE, egl.WINDOW_BIT, egl.RENDERABLE_TYPE, egl.OPENGL_BIT,
 	                egl.RED_SIZE, 8, egl.GREEN_SIZE, 8, egl.BLUE_SIZE, 8, egl.NONE}
 	count: i32
 	if !egl.ChooseConfig(d, &attrs[0], nil, 0, &count) || count == 0 { return "No EGL window configurations" }
 	configs := make([]egl.Config, count, context.temp_allocator)
 	if !egl.ChooseConfig(d, &attrs[0], raw_data(configs), count, &count) { return "Could not query EGL configurations" }
-	visual := xlib.DefaultVisual(native.display, xlib.DefaultScreen(native.display))
 	config: egl.Config
 	for candidate in configs[:count] {
 		id: i32
-		if egl.GetConfigAttrib(d, candidate, egl.NATIVE_VISUAL_ID, &id) && id == i32(visual.visualid) {
+		if egl.GetConfigAttrib(d, candidate, egl.NATIVE_VISUAL_ID, &id) && id == i32(native.visual_id) {
 			config = candidate
 			break
 		}
