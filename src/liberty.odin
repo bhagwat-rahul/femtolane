@@ -5,7 +5,9 @@ package main
 import "core:compress"
 import "core:compress/deflate"
 import "core:fmt"
+import "core:io"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "base:runtime"
 import "core:strconv"
@@ -261,12 +263,17 @@ liberty_skip_trivia :: proc(l: ^Lexer) {
 
 liberty_next_token :: proc(l: ^Lexer) -> LibertyToken {
 	liberty_skip_trivia(l)
-	start := l.idx
-	if start == len(l.src) { return {.EOF, start, start} }
+	// Spans are relative to the preserved statement (or the whole in-memory argument).
+	start := len(lexer_token(l))
+	if !lexer_available(l) { return {.EOF, start, start} }
 	c := lexer_peek(l)
 	if lexer_is_ident_start(c) || c == ESCAPE_SYMBOL {
-		lexer_scan_ident(l)
-		return {.Ident, start, l.idx}
+		lexer_scan_ident(l, c == ESCAPE_SYMBOL)
+		return {.Ident, start, len(lexer_token(l))}
+	}
+	if c == DOUBLE_QUOTE {
+		lexer_scan_quoted(l, escapes = true)
+		return {.Quoted, start, len(lexer_token(l))}
 	}
 	lexer_advance(l)
 	kind: LibertyTokenKind
@@ -278,24 +285,11 @@ liberty_next_token :: proc(l: ^Lexer) -> LibertyToken {
 	case RPAREN: kind = .RParen
 	case LCURLY: kind = .LBrace
 	case RCURLY: kind = .RBrace
-	case DOUBLE_QUOTE:
-		kind = .Quoted
-		// LUT rows are long strings. Search a contiguous span, then count its
-		// newlines in bulk; only an odd run of backslashes escapes the quote.
-		for {
-			n := strings.index_byte(string(l.src[l.idx:]), DOUBLE_QUOTE)
-			lexer_ensure(l, n >= 0, "Unterminated Liberty string")
-			i := l.idx + n
-			for i > l.idx && l.src[i-1] == ESCAPE_SYMBOL { i -= 1 }
-			escaped := (l.idx + n - i) % 2 != 0
-			lexer_advance(l, n+1)
-			if !escaped { break }
-		}
 	case:
 		kind = .Atom
 		if lexer_is_ident_char(c) { for lexer_is_ident_char(lexer_peek(l)) { lexer_advance(l) } }
 	}
-	return {kind, start, l.idx}
+	return {kind, start, len(lexer_token(l))}
 }
 
 liberty_parse_trip_point :: proc(v: f64) -> TripPoint {
@@ -316,16 +310,18 @@ liberty_number :: proc(l: ^Lexer, text: string) -> f64 {
 	return value
 }
 
-// Pull one statement header. Values and argument lists borrow input only until import ends.
+// Name and value borrow one contiguous header until the next refill.
 LibertyStatement :: struct { name, value: string, group: bool, arg_count: int }
 liberty_statement :: proc(l: ^Lexer) -> (s: LibertyStatement, more: bool) {
+	liberty_skip_trivia(l)
+	lexer_token_begin(l)
+	defer lexer_token_end(l)
 	n := liberty_next_token(l)
 	for n.kind == .Semicolon { n = liberty_next_token(l) }
 	if n.kind == .RBrace { return {}, false }
 	lexer_ensure(l, n.kind == .Ident, "Expected Liberty statement name")
-	s.name = string(l.src[n.start:n.end])
 	op := liberty_next_token(l)
-	simple := op.kind == .Colon || (op.kind == .Atom && l.src[op.start] == '=')
+	simple := op.kind == .Colon || (op.kind == .Atom && lexer_token(l)[op.start] == '=')
 	lexer_ensure(l, simple || op.kind == .LParen, "Expected ':', '=' or '('")
 	t := liberty_next_token(l)
 	start, end := t.start, t.start
@@ -336,32 +332,37 @@ liberty_statement :: proc(l: ^Lexer) -> (s: LibertyStatement, more: bool) {
 		if !simple && depth == 0 && t.kind == .Comma { s.arg_count += 1 }
 		if t.kind == .LParen { depth += 1 } else if t.kind == .RParen { depth -= 1 }
 		end = t.end
-		previous := l^
+		line := l.newlines
 		t = liberty_next_token(l)
 		// Some released ASAP7 and SKY130 libraries omit ';' before the next statement.
-		if simple && depth == 0 && l.newlines != previous.newlines {
-			next := l^
-			if t.kind == .RBrace || (t.kind == .Ident && liberty_next_token(&next).kind in bit_set[LibertyTokenKind]{.Colon, .LParen}) {
-				l^ = previous
+		if simple && depth == 0 && l.newlines != line {
+			if t.kind == .Ident { liberty_skip_trivia(l) }
+			if t.kind == .RBrace || t.kind == .Ident && (lexer_peek(l) == COLON || lexer_peek(l) == LPAREN) {
+				// Rewind within the preserved header, never rewind the reader.
+				l.idx, l.newlines = l.start + end, line
 				break
 			}
 		}
 	}
-	s.value = string(l.src[start:end])
-	if simple { s.value = liberty_unquote(s.value) } else {
+	if !simple {
 		if end > start { s.arg_count += 1 }
 		liberty_skip_trivia(l)
 		s.group = lexer_peek(l) == '{'
 		if s.group { lexer_advance(l) }
 	}
+	header := lexer_token(l)
+	s.name, s.value = header[n.start:n.end], header[start:end]
+	if simple { s.value = liberty_unquote(s.value) }
 	return s, true
 }
 
-// Unprojected groups (e.g. internal_power, test_cell) never allocate.
+// Unprojected groups (e.g. internal_power, test_cell) only retain one token.
 // Their braces still nest; the lexer hides delimiters inside strings and comments.
 liberty_skip_body :: proc(l: ^Lexer) {
 	depth := 1
 	for depth > 0 {
+		lexer_token_begin(l)
+		defer lexer_token_end(l)
 		#partial switch liberty_next_token(l).kind {
 		case .LBrace: depth += 1
 		case .RBrace: depth -= 1
@@ -395,8 +396,7 @@ liberty_pin_body :: proc(l: ^Lexer, p: ^LibertyPin, group: ^LibertyPinGroup, a: 
 }
 
 liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a: mem.Allocator, timing: ^LibertyTimingImport = nil) {
-	p: LibertyPin
-	liberty_pin_body(l, &p, nil, a, timing)
+	first := len(pins^)
 	// Split at comma tokens, not at punctuation in a bus selector or a quoted name.
 	names := Lexer{src = transmute([]byte)args, filepath = l.filepath}
 	for {
@@ -404,10 +404,12 @@ liberty_read_pins :: proc(l: ^Lexer, args: string, pins: ^[dynamic]LibertyPin, a
 		start, end := t.start, t.start
 		for t.kind != .Comma && t.kind != .EOF { end = t.end; t = liberty_next_token(&names) }
 		lexer_ensure(l, end > start, "Missing Liberty pin name")
-		p.name = strings.clone(liberty_unquote(args[start:end]), a)
-		append(pins, p)
+		append(pins, LibertyPin{name = strings.clone(liberty_unquote(args[start:end]), a)})
 		if t.kind == .EOF { break }
 	}
+	p: LibertyPin
+	liberty_pin_body(l, &p, nil, a, timing)
+	for &pin in pins^[first:] { p.name = pin.name; pin = p }
 }
 
 liberty_read_cell :: proc(l: ^Lexer, name: string, a: mem.Allocator, timing: ^LibertyTimingImport) -> LibertyCell {
@@ -455,29 +457,39 @@ liberty_read_file :: proc(liberty_filepath: string, allocator: mem.Allocator, pr
 	if open_err != nil { panic(fmt.tprintf("Cannot open Liberty file %s: %v", resolved_liberty_path, open_err)) }
 	defer os.close(file)
 	if liberty_is_gzip_path(resolved_liberty_path) {
-		output: [dynamic]byte
-		output.allocator = heap
-		defer delete(output)
 		window: [compress.CONTEXT_WINDOW_SIZE]byte
-		z := compress.init_context_from_stream(os.to_stream(file), &output, buffer = window[:])
-		if err := deflate.decompress_gzip(&z, allocator = heap); err != nil {
+		z := compress.init_context_from_stream(os.to_stream(file), buffer = window[:])
+		reader: deflate.Reader
+		defer deflate.reader_destroy(&reader)
+		if err := deflate.reader_init(&reader, &z, .Gzip, allocator = heap); err != nil {
 			panic(fmt.tprintf("Cannot decode Liberty gzip file %s: %v", resolved_liberty_path, err))
 		}
+		// deflate.reader_to_stream loses decoder errors, which can look like a truncated statement.
+		GzipSource :: struct { reader: ^deflate.Reader, path: string }
+		read_gzip :: proc(data: rawptr, mode: io.Stream_Mode, dst: []byte, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+			if mode != .Read { return 0, .Unsupported }
+			src := (^GzipSource)(data)
+			n, err := deflate.reader_read(src.reader, dst)
+			if err == io.Error.EOF { return i64(n), .EOF }
+			if err != nil { panic(fmt.tprintf("Cannot decode Liberty gzip file %s: %v", src.path, err)) }
+			return i64(n), nil
+		}
+		source := GzipSource{&reader, resolved_liberty_path}
+		lib := liberty_read_stream({read_gzip, &source}, resolved_liberty_path, allocator, process_corner)
 		if len(z.window) != 0 { panic(fmt.tprintf("Trailing data in Liberty gzip file %s", resolved_liberty_path)) }
-		return liberty_parse_source(output[:], resolved_liberty_path, allocator, process_corner)
+		return lib
 	}
-	data, err := os.read_entire_file_from_file(file, heap)
-	if err != nil { panic(fmt.tprintf("Cannot read Liberty file %s: %v", resolved_liberty_path, err)) }
-	defer delete(data, heap)
-	return liberty_parse_source(data, resolved_liberty_path, allocator, process_corner)
+	return liberty_read_stream(os.to_stream(file), resolved_liberty_path, allocator, process_corner)
 }
 
-liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, allocator: mem.Allocator, process_corner: LibertyProcessCorner) -> LibertyLibrary {
-	l: Lexer = {
-		src      = data,
-		idx      = 0,
-		filepath = resolved_liberty_path,
-	}
+liberty_read_stream :: proc(source: io.Reader, resolved_liberty_path: string, allocator: mem.Allocator, process_corner: LibertyProcessCorner, block_size := LEXER_BLOCK_SIZE) -> LibertyLibrary {
+	scratch: virtual.Arena
+	ensure(virtual.arena_init_growing(&scratch) == nil)
+	defer virtual.arena_destroy(&scratch)
+	context.allocator = virtual.arena_allocator(&scratch)
+	l: Lexer
+	ensure(lexer_stream_init(&l, source, resolved_liberty_path, block_size), "Cannot start Liberty reader")
+	defer lexer_stream_destroy(&l)
 
 	root, found := liberty_statement(&l)
 	lexer_ensure(&l, found && root.group && root.name == "library", "Expected a Liberty library group")
@@ -492,21 +504,21 @@ liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, alloca
 		pvt_corner = {process_corner = LibertyProcessCorner(process_corner_string), source_lib_filepath = source_lib_filepath},
 	}
 
-	context.allocator = allocator
-	timing := LibertyTimingImport{db = &library.nldm, templates = make(map[string]LibertyTemplate, runtime.heap_allocator()), axes = make(map[LibertyAxisKey]int, runtime.heap_allocator())}
-	timing.pending.allocator = runtime.heap_allocator()
+	timing := LibertyTimingImport{db = &library.nldm, scratch = context.allocator, templates = make(map[string]LibertyTemplate), axes = make(map[LibertyAxisKey]int)}
+	timing.pending.allocator = context.allocator
 	timing.samples.allocator = runtime.heap_allocator()
 	defer delete(timing.samples)
-	defer delete(timing.templates)
-	defer delete(timing.axes)
-	defer delete(timing.pending)
+	context.allocator = allocator
 	for {
 		s, ok := liberty_statement(&l); if !ok { break }
 		if s.group {
 			if s.name == "cell" {
 				lexer_ensure(&l, s.arg_count == 1, "Expected one Liberty cell name")
 				append(&library.cells, liberty_read_cell(&l, s.value, allocator, &timing))
-			} else if s.name == "lu_table_template" { timing.templates[liberty_unquote(s.value)] = liberty_read_template(&l) } else { liberty_skip_body(&l) }
+			} else if s.name == "lu_table_template" {
+				name := strings.clone(liberty_unquote(s.value), timing.scratch)
+				timing.templates[name] = liberty_read_template(&l, timing.scratch)
+			} else { liberty_skip_body(&l) }
 			continue
 		}
 		switch s.name {
@@ -551,12 +563,13 @@ liberty_parse_source :: proc(data: []byte, resolved_liberty_path: string, alloca
 	// The API returns the first library, but don't silently accept a truncated second one.
 	for {
 		liberty_skip_trivia(&l)
-		if l.idx == len(l.src) { break }
+		if !lexer_available(&l) { break }
 		if lexer_peek(&l) == ';' { lexer_advance(&l); continue }
 		s, ok := liberty_statement(&l)
 		lexer_ensure(&l, ok, "Unexpected top-level closing brace")
 		if s.group { liberty_skip_body(&l) }
 	}
+	if err := lexer_stream_error(&l); err != nil { panic(fmt.tprintf("Cannot read Liberty file %s: %v", resolved_liberty_path, err)) }
 	return library
 }
 
@@ -589,30 +602,27 @@ LibertyTimingDB :: struct {
 	unbound_arcs: int, // e.g. related_bus_pins, outside the scalar-pin projection
 }
 
-// Import-only names/raw index lists borrow the file. Templates must be defined
+// Import-only names and raw index lists live in scratch. Templates must be defined
 // before use (R-2020.09, cell_rise/cell_fall); pin references bind at END cell.
 LibertyTemplate :: struct { variables, indices: [3]string }
 LibertyAxisKey :: struct { kind: LibertyAxisKind, text: string }
 LibertyPendingArc :: struct { using arc: LibertyArc, sources: string }
 LibertyTimingImport :: struct {
 	db: ^LibertyTimingDB,
+	scratch: mem.Allocator,
 	templates: map[string]LibertyTemplate,
 	axes: map[LibertyAxisKey]int,
 	pending: [dynamic]LibertyPendingArc,
 	samples: [dynamic]f64,
 }
 
-liberty_read_template :: proc(l: ^Lexer) -> (t: LibertyTemplate) {
+liberty_read_template :: proc(l: ^Lexer, scratch: mem.Allocator) -> (t: LibertyTemplate) {
 	for {
 		s, ok := liberty_statement(l); if !ok { return }
 		if s.group { liberty_skip_body(l); continue }
 		switch s.name {
-		case "variable_1": t.variables[0] = s.value
-		case "variable_2": t.variables[1] = s.value
-		case "variable_3": t.variables[2] = s.value
-		case "index_1": t.indices[0] = s.value
-		case "index_2": t.indices[1] = s.value
-		case "index_3": t.indices[2] = s.value
+		case "variable_1", "variable_2", "variable_3": t.variables[s.name[len(s.name)-1]-'1'] = strings.clone(s.value, scratch)
+		case "index_1", "index_2", "index_3": t.indices[s.name[len(s.name)-1]-'1'] = strings.clone(s.value, scratch)
 		}
 	}
 }
@@ -639,6 +649,7 @@ liberty_axis :: proc(l: ^Lexer, imp: ^LibertyTimingImport, kind: LibertyAxisKind
 	for i in start+1 ..< len(db.points) { lexer_ensure(l, db.points[i] > db.points[i-1], "NLDM indices must increase") }
 	append(&db.axes, LibertyAxis{kind, {start, n}})
 	id := len(db.axes)
+	key.text = strings.clone(raw, imp.scratch)
 	imp.axes[key] = id
 	return id
 }
@@ -671,17 +682,19 @@ liberty_read_delay_table :: proc(l: ^Lexer, imp: ^LibertyTimingImport, name: str
 		case "index_1", "index_2":
 			i := int(s.name == "index_2")
 			lexer_ensure(l, i < dims && table.values.count == 0, "Unexpected timing table index")
-			if base := t.indices[i]; base != "" {
-				base_id := liberty_axis(l, imp, kinds[i], base)
-				id := liberty_axis(l, imp, kinds[i], s.value)
+			lexer_ensure(l, table.axes[i] == 0, "Duplicate timing table index")
+			base_id := 0
+			if base := t.indices[i]; base != "" { base_id = liberty_axis(l, imp, kinds[i], base) }
+			id := liberty_axis(l, imp, kinds[i], s.value)
+			if base_id != 0 {
 				lexer_ensure(l, db.axes[id-1].points.count == db.axes[base_id-1].points.count, "Timing index override changes dimensions")
 			}
-			t.indices[i] = s.value
+			table.axes[i] = id
 		case "values":
 			lexer_ensure(l, table.values.count == 0, "Duplicate table values")
 			sizes := [2]int{1, 1}
 			for i in 0..<dims {
-				table.axes[i] = liberty_axis(l, imp, kinds[i], t.indices[i])
+				if table.axes[i] == 0 { table.axes[i] = liberty_axis(l, imp, kinds[i], t.indices[i]) }
 				sizes[i] = db.axes[table.axes[i]-1].points.count
 			}
 			rows := Lexer{src = transmute([]byte)s.value, filepath = l.filepath}
@@ -721,8 +734,8 @@ liberty_read_timing :: proc(l: ^Lexer, imp: ^LibertyTimingImport) -> (p: Liberty
 			continue
 		}
 		switch s.name {
-		case "related_pin": p.sources = s.value
-		case "when": p.condition = s.value
+		case "related_pin": p.sources = strings.clone(s.value, imp.scratch)
+		case "when": p.condition = strings.clone(s.value, imp.scratch)
 		case "mode": p.mode_dependent = true // Requires mode selection, not just pin values.
 		case "default_timing": p.default_timing = s.value == "true"
 		case "timing_sense":

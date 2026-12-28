@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:io"
+import "core:strings"
 
 WHITESPACE :: ' '
 WHITESPACE_TAB :: '\t'
@@ -40,9 +41,12 @@ LexerStream :: struct {
 	spill:  [dynamic]byte,
 }
 
+LEXER_BLOCK_SIZE :: 64 * 1024
+
 // The caller's scratch arena owns the stream, its blocks and any token spill.
-lexer_stream_init :: proc(l: ^Lexer, source: io.Reader, path: string, block_size: int) -> bool {
+lexer_stream_init :: proc(l: ^Lexer, source: io.Reader, path: string, block_size := LEXER_BLOCK_SIZE) -> bool {
 	l^ = {filepath = path, stream = new(LexerStream), start = -1}
+	l.stream.spill.allocator = context.allocator
 	return stream_init(&l.stream.reader, source, non_zero_make([]byte, 2 * block_size))
 }
 
@@ -130,25 +134,34 @@ lexer_consume :: #force_inline proc(l: ^Lexer, c: byte) {
 	lexer_advance(l)
 }
 
-lexer_scan_double_quote_wrapped_string :: #force_inline proc(l: ^Lexer) -> (unwrapped_string: string) {
+// The enclosing token or statement keeps the opening quote and any split escapes.
+lexer_scan_quoted :: proc(l: ^Lexer, escapes: bool) {
 	lexer_consume(l, DOUBLE_QUOTE)
-	lexer_token_begin(l)
-	defer lexer_token_end(l)
-	for lexer_available(l) { if lexer_peek(l) == DOUBLE_QUOTE { break } else { lexer_advance(l) } }
-	lexer_ensure(l = l, condition = l.idx < len(l.src), err_msg = "Unterminated string")
-	unwrapped_string = lexer_token(l)
-	lexer_consume(l, DOUBLE_QUOTE)
-	return unwrapped_string
+	for lexer_available(l) {
+		n := strings.index_byte(string(l.src[l.idx:]), DOUBLE_QUOTE)
+		if n < 0 { lexer_advance(l, len(l.src)-l.idx); continue }
+		quote := l.idx + n
+		i := quote
+		if escapes { for i > 0 && l.src[i-1] == ESCAPE_SYMBOL { i -= 1 } }
+		lexer_advance(l, n+1)
+		if (quote-i)%2 == 0 { return }
+	}
+	lexer_panic(l, "Unterminated string")
 }
 
 lexer_is_ident_start :: #force_inline proc "contextless" (b: byte) -> bool { return IDENT_START[b] }
 lexer_is_ident_char :: #force_inline proc "contextless" (b: byte) -> bool { return IDENT_CHAR[b] }
 
 // Borrowed until the next refill. Keep the escape prefix for canonicalization.
-lexer_scan_ident :: #force_inline proc(l: ^Lexer) -> string {
+lexer_read_ident :: #force_inline proc(l: ^Lexer) -> string {
 	escaped := lexer_peek(l) == ESCAPE_SYMBOL
 	lexer_token_begin(l)
 	defer lexer_token_end(l)
+	lexer_scan_ident(l, escaped)
+	return lexer_token(l)[int(escaped):]
+}
+
+lexer_scan_ident :: #force_inline proc(l: ^Lexer, escaped: bool) {
 	if escaped {
 		lexer_consume(l, ESCAPE_SYMBOL)
 		for {
@@ -165,7 +178,6 @@ lexer_scan_ident :: #force_inline proc(l: ^Lexer) -> string {
 			if i < len(l.src) || !lexer_available(l) { break }
 		}
 	}
-	return lexer_token(l)[int(escaped):]
 }
 
 lexer_skip_newlines_and_whitespaces :: #force_inline proc(l: ^Lexer) {

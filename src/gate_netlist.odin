@@ -200,7 +200,7 @@ netlist_read_stream :: proc(source: io.Reader, path: string, size: int, macros: 
 }
 
 handle_ident :: proc(l: ^Lexer, b: ^NetlistBuilder) -> string {
-	ident := lexer_scan_ident(l)
+	ident := lexer_read_ident(l)
 	switch ident {
 	case KEYWORD_ASSIGN: lexer_skip_c_trivia(l); return handle_assign_statement(l, b)
 	case KEYWORD_MODULE: lexer_skip_c_trivia(l); handle_module_statement(l, b)
@@ -216,7 +216,7 @@ handle_ident :: proc(l: ^Lexer, b: ^NetlistBuilder) -> string {
 
 handle_module_statement :: proc(l: ^Lexer, b: ^NetlistBuilder) {
 	lexer_ensure(l, b.module_name == "", "Expected one flattened module")
-	b.module_name = strings.clone(lexer_scan_ident(l), b.allocator)
+	b.module_name = strings.clone(lexer_read_ident(l), b.allocator)
 	// Yosys repeats the port declarations in the module body.
 	for lexer_peek(l) != SEMICOLON { lexer_advance(l) }
 	lexer_consume(l, SEMICOLON)
@@ -293,7 +293,7 @@ parse_bus :: proc(l: ^Lexer) -> (left, right: int) {
 // other escapes canonically so \a[0]  and a[0] (and their selects) stay distinct.
 netlist_scan_name :: proc(l: ^Lexer) -> string {
 	escaped := lexer_peek(l) == ESCAPE_SYMBOL
-	name := lexer_scan_ident(l)
+	name := lexer_read_ident(l)
 	if !escaped { return name }
 	simple := len(name) > 0 && lexer_is_ident_start(name[0])
 	for c in transmute([]byte)name { if !lexer_is_ident_char(c) { simple = false; break } }
@@ -441,10 +441,10 @@ handle_instantiation :: proc(l: ^Lexer, b: ^NetlistBuilder, cell_name: string) -
 	if !exists {
 		missing := strings.clone(cell_name)
 		lexer_skip_c_trivia(l)
-		return fmt.tprintf("%s:%d: missing LEF macro %q for instance %q", l.filepath, l.newlines+1, missing, lexer_scan_ident(l))
+		return fmt.tprintf("%s:%d: missing LEF macro %q for instance %q", l.filepath, l.newlines+1, missing, lexer_read_ident(l))
 	}
 	lexer_skip_c_trivia(l)
-	instance := intern_name(&b.instance_names, &b.instance_index, lexer_scan_ident(l))
+	instance := intern_name(&b.instance_names, &b.instance_index, lexer_read_ident(l))
 	if int(instance) != len(b.cells) {
 		return fmt.tprintf("%s:%d: duplicate instance %q", l.filepath, l.newlines+1, name_at(&b.instance_names, instance))
 	}
@@ -458,7 +458,7 @@ handle_instantiation :: proc(l: ^Lexer, b: ^NetlistBuilder, cell_name: string) -
 		check_for_and_handle_attribute(l)
 		lexer_consume(l, DOT)
 		lexer_skip_c_trivia(l)
-		pin := lexer_scan_ident(l)
+		pin := lexer_read_ident(l)
 		index := 0
 		for index < len(ports) && ports[index].name != pin { index += 1 }
 		if index == len(ports) {
