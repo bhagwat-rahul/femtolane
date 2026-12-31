@@ -1,0 +1,67 @@
+import std;
+
+[[layout(.Std430)]]
+struct Rect {
+	bounds: f32x4,
+	top: f32x4,
+	bottom: f32x4,
+	style: f32x2,
+	visible: u32x2,
+}
+
+fn unpack_clip(edges: u32x2) -> u32x4 {
+	return u32x4 { edges.x & 65535, edges.x >> 16, edges.y & 65535, edges.y >> 16 };
+}
+
+struct Instances {
+	[[storage(0)]] rects: [array; _]Rect,
+	[[immediate(0)]] projection: f32x2,
+}
+
+struct VertexOut {
+	[[position]] position: f32x4,
+	[[location(0)]] local: f32x4,
+	[[location(1)]] color: f32x4,
+	[[location(2)]] shape: f32x2,
+}
+
+[[stage(.Vertex)]]
+fn vs(input: Instances) -> VertexOut with (v: std::Vertex) {
+	let r = input.rects[v.instance];
+	let clip = unpack_clip(r.visible) as f32x4;
+	let p = f32x2 { (v.index & 1) != 0 ? clip.z : clip.x, (v.index & 2) != 0 ? clip.w : clip.y };
+	let extent = (r.bounds.zw - r.bounds.xy) * 0.5;
+	let offset = p - r.bounds.xy;
+	let color = r.top + (r.bottom - r.top) * (0.5 * offset.y / extent.y);
+	let shape = r.style.x < 0.0 ? r.style - offset : r.style;
+	let ndc = p * input.projection + f32x2 { -1.0, 1.0 };
+	return { f32x4 { ndc, 0.0, 1.0 }, f32x4 { offset - extent, extent }, color, shape };
+}
+
+struct Fragment {
+	[[location(0)]] local: f32x4,
+	[[location(1)]] color: f32x4,
+	[[location(2)]] shape: f32x2,
+	[[storage(1)]] atlas: [array; _]u32,
+	[[immediate(8)]] stride: u32,
+}
+
+struct Output {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment), math(.NoNaNs, .NoInfs)]]
+fn ps(f: Fragment) -> Output {
+	let coverage = 0.0;
+	if f.shape.x < 0.0 {
+		let uv = (-f.shape) as u32x2;
+		let j = uv.y * f.stride + uv.x;
+		coverage = (((f.atlas[j/4] >> (8*(j%4))) & 255) as f32) / 255.0;
+	} else {
+		let d = std::abs(f.local.xy) - f.local.zw + f.shape.x;
+		let dist = std::length(std::max(d, f32x2 { 0.0, 0.0 })) + std::min(std::max(d.x, d.y), 0.0) - f.shape.x;
+		coverage = std::clamp(0.5 - dist, 0.0, 1.0);
+		if f.shape.y > 0.0 { coverage -= std::clamp(0.5 - dist - f.shape.y, 0.0, 1.0); }
+	}
+	return { f32x4 { f.color.rgb, f.color.a * coverage } };
+}

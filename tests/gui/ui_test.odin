@@ -528,7 +528,7 @@ test_truncated_label :: proc(t: ^testing.T) {
 		// The whole name must be visible below the source, including wrapped lines.
 		glyphs := 0
 		for r in draw.end_frame().rects {
-			if r.style.x < 0 && r.visible.y > w.mouse.y + 20 { glyphs += 1 }
+			if r.style.x < 0 && f32(r.visible.y) > w.mouse.y + 20 { glyphs += 1 }
 		}
 		testing.expect_value(t, glyphs, len(name) if ms == 500 else 0)
 		testing.expect_value(t, u.deadline != {}, ms < 500)

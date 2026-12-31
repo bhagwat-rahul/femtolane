@@ -1,0 +1,45 @@
+import std;
+
+struct Grid {
+	[[immediate(0)]] clip: f32x4,
+	[[immediate(16)]] color: f32x4,
+	[[immediate(32)]] origin: f32x2,
+	[[immediate(40)]] mouse: f32x2,
+	[[immediate(48)]] projection: f32x2,
+	[[immediate(56)]] step: f32,
+	[[immediate(60)]] scale: f32,
+	[[immediate(64)]] columns: u32,
+}
+
+struct Dot {
+	[[position]] position: f32x4,
+	[[location(0)]] local: f32x3,
+	[[location(1)]] color: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn vs(g: Grid) -> Dot with (v: std::Vertex) {
+	let id = v.instance as u32;
+	let cell = u32x2 { id % g.columns, id / g.columns } as f32x2;
+	let center = g.origin + cell * g.step;
+	let delta = center - g.mouse;
+	let light = std::max(0.0, 1.0 - std::dot(delta, delta) / 14400.0);
+	let color = f32x4 { ...g.color.xyz, g.color.w * (1.0 + 2.0 * light) };
+	let corner = f32x2 { (v.index & 1) != 0 ? 1.0 : -1.0, (v.index & 2) != 0 ? 1.0 : -1.0 };
+	let p = std::ceil(std::clamp((center + corner) * g.scale, g.clip.xy, g.clip.zw) - 0.5);
+	let ndc = p * g.projection + f32x2 { -1.0, 1.0 };
+	return { f32x4 { ndc, 0.0, 1.0 }, f32x3 { ...p - center * g.scale, g.scale }, color };
+}
+
+struct Fragment {
+	[[location(0)]] local: f32x3,
+	[[location(1)]] color: f32x4,
+}
+
+struct Output { [[color(0)]] color: f32x4, }
+
+[[stage(.Fragment)]]
+fn ps(f: Fragment) -> Output {
+	let coverage = std::clamp(0.5 - (std::length(f.local.xy) - f.local.z), 0.0, 1.0);
+	return { f32x4 { ...f.color.xyz, f.color.w * coverage } };
+}

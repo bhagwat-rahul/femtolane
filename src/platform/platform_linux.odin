@@ -9,7 +9,6 @@ import "vendor:x11/xlib"
 Native :: struct {
 	display: ^xlib.Display,
 	window: xlib.Window,
-	visual_id: xlib.VisualID,
 	protocols, delete_window: xlib.Atom,
 	clipboard, targets, utf8: xlib.Atom,
 	selection: [dynamic]byte,
@@ -113,7 +112,6 @@ native_open :: proc(w: ^Window, title: cstring) -> string {
 	h := xlib.CreateSimpleWindow(d, xlib.DefaultRootWindow(d), 0, 0, u32(w.pixels.x), u32(w.pixels.y), 0, 0, 0xffffff)
 	w.native = {
 		display = d, window = h,
-		visual_id = xlib.DefaultVisual(d, xlib.DefaultScreen(d)).visualid,
 		protocols = xlib.InternAtom(d, "WM_PROTOCOLS", false),
 		delete_window = xlib.InternAtom(d, "WM_DELETE_WINDOW", false),
 		clipboard = xlib.InternAtom(d, "CLIPBOARD", false),

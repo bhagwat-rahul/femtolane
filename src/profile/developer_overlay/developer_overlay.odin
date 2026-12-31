@@ -3,6 +3,7 @@ package developer_overlay
 @(require) import "core:fmt"
 @(require) import "core:mem/virtual"
 @(require) import "core:time"
+@(require) import "../../gpu"
 @(require) import ui "../../gui"
 @(require) import "../../gui/draw"
 @(require) import "../../gui/render"
@@ -71,7 +72,7 @@ when profile.ENABLED {
 		s.layout, s.paint, s.boxes = 0, 0, 0
 		d.build = time.tick_diff(start, submit) - d.layout - d.paint
 		d.submit = time.tick_diff(submit, end)
-		d.instances, d.calls = len(batch.rects), render.draw_calls
+		d.instances, d.calls = len(batch.rects), gpu.draw_calls
 		if batch.atlas.data != nil { d.uploads += 1 }
 		d.used = virtual.arena_total_used(d.scratch)
 		d.peak = max(d.peak, d.used)

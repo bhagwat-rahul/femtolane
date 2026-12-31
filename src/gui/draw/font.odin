@@ -33,8 +33,7 @@ destroy_font :: proc() {
 atlas_update :: proc() -> render.Atlas_Update {
 	dirty: [4]f32
 	if !fs.ValidateTexture(&font, &dirty) { return {} }
-	return {data = font.textureData, size = {font.width, font.height},
-	        dirty = {int(dirty.x), int(dirty.y), int(dirty.z), int(dirty.w)}}
+	return {font.textureData, font.width, int(dirty.y)*font.width, int(dirty.w-dirty.y)*font.width}
 }
 
 // Frame-local. Glyph bounds and atlas origins are pixels; layout and carets use logical units.

@@ -185,19 +185,9 @@ draw_canvas :: proc(r: draw.Bounds, input: ui.Signal, data: rawptr) {
 	line.a *= 0.22
 	if ws.grid && ws.pattern == 1 {
 		for x := r.x + step/2; x < r.z; x += step { draw.rect({x, r.y, x+1, r.w}, line) }
-	}
-	for y := r.y + step/2; ws.grid && y < r.w; y += step {
-		if ws.pattern == 1 {
-			draw.rect({r.x, y, r.z, y+1}, line)
-			continue
-		}
-		for x := r.x + step/2; x < r.z; x += step {
-			d := [2]f32{x, y} - mouse
-			light := max(0, 1 - (d.x * d.x + d.y * d.y) / (120 * 120))
-			dot := line
-			dot.a *= 1 + 2 * light
-			draw.rect({x - 1, y - 1, x + 1, y + 1}, dot, 1)
-		}
+		for y := r.y + step/2; y < r.w; y += step { draw.rect({r.x, y, r.z, y+1}, line) }
+	} else if ws.grid {
+		draw.dot_grid(r, mouse, step, line)
 	}
 
 	if ws.center_mark { draw_center_mark((r.xy + r.zw) * 0.5) }
